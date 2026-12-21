@@ -614,15 +614,26 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 (fs::read_to_string(&p)?, commit_msg)
             } else {
                 let d_out = Command::new("git").args(["diff", &base]).output()?;
+                if !d_out.status.success() {
+                    return Err(FaradayError::fail_closed(format!(
+                        "git diff '{}' failed (fail-closed): {}",
+                        base,
+                        String::from_utf8_lossy(&d_out.stderr).trim()
+                    )));
+                }
                 let m_out = Command::new("git")
                     .args(["log", "--format=%B", &format!("{base}..HEAD")])
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                    .unwrap_or_default();
+                    .output()?;
+                if !m_out.status.success() {
+                    return Err(FaradayError::fail_closed(format!(
+                        "git log '{}..HEAD' failed (fail-closed): {}",
+                        base,
+                        String::from_utf8_lossy(&m_out.stderr).trim()
+                    )));
+                }
                 (
                     String::from_utf8_lossy(&d_out.stdout).to_string(),
-                    format!("{commit_msg}\n{m_out}"),
+                    format!("{commit_msg}\n{}", String::from_utf8_lossy(&m_out.stdout)),
                 )
             };
             let rep = verify_diff(

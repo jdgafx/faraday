@@ -62,13 +62,25 @@ pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Ve
     for arg in args {
         let lc = arg.to_ascii_lowercase();
         if lc == "--ignore-scripts=false"
+            || lc == "--config.ignore-scripts=false"
             || lc == "--no-ignore-scripts"
             || lc == "--foreground-scripts"
             || lc == "--allow-scripts"
+            || lc == "npm_config_ignore_scripts=false"
             || lc.starts_with("--run-script=postinstall")
         {
             return Err(FaradayError::fail_closed(format!(
                 "supply-chain guard blocked lifecycle script flag '{arg}' (default is ignore-scripts=true)"
+            )));
+        }
+    }
+    for pair in args.windows(2) {
+        let k = pair[0].to_ascii_lowercase();
+        let v = pair[1].to_ascii_lowercase();
+        if (k == "--ignore-scripts" || k == "--config.ignore-scripts") && v == "false" {
+            return Err(FaradayError::fail_closed(format!(
+                "supply-chain guard blocked lifecycle script flag '{} {}' (default is ignore-scripts=true)",
+                pair[0], pair[1]
             )));
         }
     }
@@ -77,9 +89,16 @@ pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Ve
     let mut env = Vec::new();
     if pm.is_js() {
         env.push(("npm_config_ignore_scripts".to_string(), "true".to_string()));
-        let is_install = out.iter().any(|a| matches!(a.as_str(), "install" | "i" | "add"));
+        let is_install = out
+            .iter()
+            .any(|a| matches!(a.as_str(), "install" | "i" | "add" | "ci"));
         if is_install && !out.iter().any(|a| a == "--ignore-scripts") {
-            out.push("--ignore-scripts".to_string());
+            // Insert BEFORE `--` separator so the package manager actually enforces it!
+            if let Some(dd_idx) = out.iter().position(|a| a == "--") {
+                out.insert(dd_idx, "--ignore-scripts".to_string());
+            } else {
+                out.push("--ignore-scripts".to_string());
+            }
         }
     }
     Ok((out, env))
@@ -269,6 +288,25 @@ mod tests {
             &["install".to_string(), "--ignore-scripts=false".to_string()],
         )
         .is_err());
+        assert!(enforce_ignore_scripts(
+            PackageManager::Npm,
+            &["install".to_string(), "--ignore-scripts".to_string(), "false".to_string()],
+        )
+        .is_err());
+        assert!(enforce_ignore_scripts(
+            PackageManager::Npm,
+            &["install".to_string(), "--config.ignore-scripts=false".to_string()],
+        )
+        .is_err());
+
+        let (ci_args, _) = enforce_ignore_scripts(
+            PackageManager::Npm,
+            &["ci".to_string(), "--".to_string(), "--audit".to_string()],
+        )
+        .unwrap();
+        let flag_pos = ci_args.iter().position(|a| a == "--ignore-scripts").unwrap();
+        let dd_pos = ci_args.iter().position(|a| a == "--").unwrap();
+        assert!(flag_pos < dd_pos, "--ignore-scripts must appear before `--`");
     }
 
     #[tokio::test]

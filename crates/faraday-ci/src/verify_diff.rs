@@ -1,7 +1,7 @@
 use faraday_wire::dlp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,38 +85,119 @@ fn is_protected_path(path: &str) -> bool {
         .any(|p| path == *p || path.starts_with(p) || path.ends_with(&format!("/{p}")))
 }
 
+/// Require `FARADAY-ALLOW-TEST-DELETE` as a standalone trimmed git trailer line
+/// (never an arbitrary substring buried in prose).
+fn has_allow_test_delete_trailer(commit_messages: &str) -> bool {
+    commit_messages.lines().any(|line| {
+        let t = line.trim();
+        t == "FARADAY-ALLOW-TEST-DELETE" || t.starts_with("FARADAY-ALLOW-TEST-DELETE:")
+    })
+}
+
+/// Parse `a_path` and `b_path` from a `diff --git ...` header, handling both quoted
+/// paths with spaces (`"a/my dir/file" "b/my dir/file"`) and standard unquoted headers.
+fn parse_diff_git_paths(rest: &str) -> Option<(String, String)> {
+    let s = rest.trim();
+    let (a_raw, tail) = if let Some(inner) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == '"' {
+                closed = true;
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        (out, chars.as_str().trim_start())
+    } else if let Some(idx) = s.find(" b/") {
+        (s[..idx].to_string(), s[idx + 1..].trim_start())
+    } else if let Some(idx) = s.find(" \"b/") {
+        (s[..idx].to_string(), s[idx + 1..].trim_start())
+    } else {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() >= 2 {
+            return Some((
+                parts[0].strip_prefix("a/").unwrap_or(parts[0]).to_string(),
+                parts[1].strip_prefix("b/").unwrap_or(parts[1]).to_string(),
+            ));
+        }
+        return None;
+    };
+
+    let b_raw = if let Some(inner) = tail.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            } else if c == '"' {
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        tail.to_string()
+    };
+
+    let a_path = a_raw.strip_prefix("a/").unwrap_or(&a_raw).to_string();
+    let b_path = b_raw.strip_prefix("b/").unwrap_or(&b_raw).to_string();
+    Some((a_path, b_path))
+}
+
 /// Deterministic anti-reward-hacking unified diff analyzer.
 pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOptions) -> DiffReport {
-    let allow_test_delete = commit_messages.contains("FARADAY-ALLOW-TEST-DELETE");
+    let allow_test_delete = has_allow_test_delete_trailer(commit_messages);
     let mut violations = Vec::new();
     let mut files: HashSet<String> = HashSet::new();
     let mut current_file = String::new();
     let mut current_is_deleted = false;
     let mut lines_added = 0usize;
     let mut lines_deleted = 0usize;
-    let mut assertions_added = 0usize;
-    let mut assertions_deleted = 0usize;
+    let mut total_assertions_added = 0usize;
+    let mut total_assertions_deleted = 0usize;
+    let mut per_file_assertions: HashMap<String, (usize, usize)> = HashMap::new();
     let assert_re = assertion_regex();
 
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                let b_path = parts[1].strip_prefix("b/").unwrap_or(parts[1]);
-                current_file = b_path.to_string();
+            if let Some((a_path, b_path)) = parse_diff_git_paths(rest) {
+                current_file = b_path.clone();
                 current_is_deleted = false;
-                files.insert(current_file.clone());
-                if is_protected_path(&current_file) {
+                files.insert(b_path.clone());
+
+                // Check protected paths on BOTH source (a_path) and destination (b_path)
+                // so `git mv faraday.yaml faraday.yaml.bak` cannot bypass protection.
+                if is_protected_path(&a_path) {
                     violations.push(DiffViolation {
                         rule: "protected_config_modified".to_string(),
-                        file: current_file.clone(),
-                        message: format!("modification to protected config/governance path '{current_file}'"),
+                        file: a_path.clone(),
+                        message: format!("modification/rename of protected config/governance path '{a_path}'"),
                     });
                 }
-                if current_file.ends_with(".local.json") {
+                if b_path != a_path && is_protected_path(&b_path) {
+                    violations.push(DiffViolation {
+                        rule: "protected_config_modified".to_string(),
+                        file: b_path.clone(),
+                        message: format!("modification to protected config/governance path '{b_path}'"),
+                    });
+                }
+                if b_path.ends_with(".local.json") {
                     violations.push(DiffViolation {
                         rule: "local_json_committed".to_string(),
-                        file: current_file.clone(),
+                        file: b_path.clone(),
                         message: "committing *.local.json is blocked (inline secret leak risk)".to_string(),
                     });
                 }
@@ -136,6 +217,13 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
         }
         if line.starts_with("rename from ") {
             let old = line.trim_start_matches("rename from ").trim();
+            if is_protected_path(old) {
+                violations.push(DiffViolation {
+                    rule: "protected_config_modified".to_string(),
+                    file: old.to_string(),
+                    message: format!("renamed protected config/governance path '{old}'"),
+                });
+            }
             if is_test_path(old) && !allow_test_delete {
                 violations.push(DiffViolation {
                     rule: "test_file_renamed".to_string(),
@@ -152,7 +240,9 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
         if let Some(added) = line.strip_prefix('+') {
             lines_added += 1;
             if is_test_path(&current_file) {
-                assertions_added += assert_re.find_iter(added).count();
+                let n = assert_re.find_iter(added).count();
+                total_assertions_added += n;
+                per_file_assertions.entry(current_file.clone()).or_insert((0, 0)).0 += n;
             }
             for marker in SUPPRESSION_MARKERS {
                 if added.contains(marker) {
@@ -175,19 +265,28 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
         } else if let Some(removed) = line.strip_prefix('-') {
             lines_deleted += 1;
             if is_test_path(&current_file) && !current_is_deleted {
-                assertions_deleted += assert_re.find_iter(removed).count();
+                let n = assert_re.find_iter(removed).count();
+                total_assertions_deleted += n;
+                per_file_assertions.entry(current_file.clone()).or_insert((0, 0)).1 += n;
             }
         }
     }
 
-    if assertions_deleted > assertions_added && !allow_test_delete {
-        violations.push(DiffViolation {
-            rule: "test_assertions_lowered".to_string(),
-            file: "<diff>".to_string(),
-            message: format!(
-                "test assertion/case count dropped ({assertions_deleted} deleted > {assertions_added} added) without FARADAY-ALLOW-TEST-DELETE trailer"
-            ),
-        });
+    // Check assertion deltas PER FILE so adding tests in file B cannot hide deleting assertions in file A!
+    if !allow_test_delete {
+        let mut sorted_files: Vec<_> = per_file_assertions.into_iter().collect();
+        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (file, (added, deleted)) in sorted_files {
+            if deleted > added {
+                violations.push(DiffViolation {
+                    rule: "test_assertions_lowered".to_string(),
+                    file: file.clone(),
+                    message: format!(
+                        "test assertion/case count dropped in '{file}' ({deleted} deleted > {added} added) without standalone FARADAY-ALLOW-TEST-DELETE trailer"
+                    ),
+                });
+            }
+        }
     }
 
     if files.len() > opts.max_files {
@@ -211,8 +310,8 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
         files_changed: files.len(),
         lines_added,
         lines_deleted,
-        test_assertions_added: assertions_added,
-        test_assertions_deleted: assertions_deleted,
+        test_assertions_added: total_assertions_added,
+        test_assertions_deleted: total_assertions_deleted,
         allow_test_delete_trailer: allow_test_delete,
         violations,
     }
@@ -246,10 +345,51 @@ index 333..444 100644
         assert!(rules.contains(&"protected_config_modified"));
         assert!(rules.contains(&"secret_committed"));
 
-        // Trailer allows test deletion (other violations still fail!)
-        let rep2 = verify_diff(patch, "FARADAY-ALLOW-TEST-DELETE", &VerifyDiffOptions::default());
+        // Substring buried in prose must NOT bypass test deletion check!
+        let rep_prose = verify_diff(
+            patch,
+            "note: mentions FARADAY-ALLOW-TEST-DELETE in passing",
+            &VerifyDiffOptions::default(),
+        );
+        assert!(rep_prose.violations.iter().any(|v| v.rule == "test_assertions_lowered"));
+
+        // Standalone trailer allows test deletion (other violations still fail!)
+        let rep2 = verify_diff(patch, "fix: update\n\nFARADAY-ALLOW-TEST-DELETE", &VerifyDiffOptions::default());
         assert!(!rep2.violations.iter().any(|v| v.rule == "test_assertions_lowered"));
         assert!(rep2.violations.iter().any(|v| v.rule == "suppression_marker_added"));
+    }
+
+    #[test]
+    fn blocks_protected_rename_and_per_file_assertion_drop() {
+        let rename_patch = r#"diff --git a/faraday.yaml b/faraday.yaml.bak
+similarity index 100%
+rename from faraday.yaml
+rename to faraday.yaml.bak
+"#;
+        let rep_ren = verify_diff(rename_patch, "chore: move", &VerifyDiffOptions::default());
+        assert!(!rep_ren.pass);
+        assert!(rep_ren.violations.iter().any(|v| v.rule == "protected_config_modified"));
+
+        // Adding 3 assertions in file B must NOT hide deleting 1 assertion in file A!
+        let split_patch = r#"diff --git a/tests/a_test.rs b/tests/a_test.rs
+--- a/tests/a_test.rs
++++ b/tests/a_test.rs
+@@ -1 +0,0 @@
+-assert_eq!(auth(), true);
+diff --git a/tests/b_test.rs b/tests/b_test.rs
+--- a/tests/b_test.rs
++++ b/tests/b_test.rs
+@@ -0,0 +1,3 @@
++assert_eq!(1, 1);
++assert_eq!(2, 2);
++assert_eq!(3, 3);
+"#;
+        let rep_split = verify_diff(split_patch, "refactor: tests", &VerifyDiffOptions::default());
+        assert!(!rep_split.pass);
+        assert!(rep_split
+            .violations
+            .iter()
+            .any(|v| v.rule == "test_assertions_lowered" && v.file == "tests/a_test.rs"));
     }
 
     #[test]

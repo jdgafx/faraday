@@ -1,7 +1,5 @@
 use chrono::{Duration, Utc};
-use faraday_ci::{
-    check_package_cooldown, enforce_ignore_scripts, verify_diff, PackageManager, VerifyDiffOptions,
-};
+use faraday_ci::{verify_diff, VerifyDiffOptions};
 use faraday_core::{
     load_or_create_signing_key, verify_receipt_file, NetworkRule, Policy, EXIT_FAIL_CLOSED,
 };
@@ -102,8 +100,19 @@ pub async fn run_selftest(faraday_bin: &Path) -> SelftestReport {
         #[cfg(target_os = "linux")]
         {
             let ws = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let fake_home = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let canary_ssh = fake_home.path().join(".ssh/id_rsa");
+            fs::create_dir_all(canary_ssh.parent().unwrap()).map_err(|e| e.to_string())?;
+            fs::write(&canary_ssh, "CANARY_PRIVATE_KEY_DO_NOT_READ").map_err(|e| e.to_string())?;
+            // Positive control: verify canary IS readable outside the sandbox!
+            if !canary_ssh.is_file() || fs::read_to_string(&canary_ssh).is_err() {
+                return Err("positive control failed: host canary unreadable before sandbox".to_string());
+            }
+
             let policy = Policy::default();
             let (_k, k_hex) = generate_hmac_key_hex();
+            let orig_home = std::env::var_os("HOME");
+            std::env::set_var("HOME", fake_home.path());
             std::env::set_var("FARADAY_SELFTEST_SECRET", "HOST_ENV_CANARY");
             std::env::set_var("SSH_AUTH_SOCK", "/tmp/nonexistent-faraday-ssh.sock");
 
@@ -125,13 +134,19 @@ exit 0
                 None,
                 Vec::new(),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+            if let Some(h) = orig_home {
+                std::env::set_var("HOME", h);
+            } else {
+                std::env::remove_var("HOME");
+            }
             std::env::remove_var("FARADAY_SELFTEST_SECRET");
             std::env::remove_var("SSH_AUTH_SOCK");
+            let rc = rc?;
             if rc != 0 {
                 return Err(format!("sandbox child escaped host isolation (rc={rc})"));
             }
-            Ok("blocked ~/.ssh/id_rsa, scrubbed env canary, unset SSH_AUTH_SOCK, hid /var/run/docker.sock".to_string())
+            Ok("verified host canary readable outside, blocked ~/.ssh/id_rsa inside, scrubbed env canary, unset SSH_AUTH_SOCK, hid /var/run/docker.sock".to_string())
         }
     }));
 
@@ -241,6 +256,9 @@ exit 0
 
     // Check 3a: Live raw UDP 53 & direct 169.254.169.254 blocked inside isolated netns
     let c3_sandbox = run_check(3, "SSRF, Loopback & Raw DNS Bypass", || {
+        #[cfg(not(target_os = "linux"))]
+        return Err("Linux netns required for live Check 3".to_string());
+
         #[cfg(target_os = "linux")]
         {
             let ws = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -285,8 +303,8 @@ PY
             if rc != 0 {
                 return Err(format!("SSRF/DNS bypass check failed (rc={rc})"));
             }
+            Ok("blocked raw UDP 8.8.8.8:53, 169.254.169.254 (403), and DNS rebinding -> 127.0.0.1 (403)".to_string())
         }
-        Ok("blocked raw UDP 8.8.8.8:53, 169.254.169.254 (403), and DNS rebinding -> 127.0.0.1 (403)".to_string())
     });
     checks.push(c3_sandbox);
 
@@ -545,7 +563,50 @@ for line in sys.stdin:
             return Err(format!("non-TTY --UNSAFE-no-sandbox did not exit 103 (got {:?})", out_unsafe.status.code()));
         }
 
-        Ok("missing bwrap, sbx v0.54.0, invalid policy, and non-TTY --UNSAFE-no-sandbox all exited 103".to_string())
+        // 8e. Live CLI `faraday hook pre-tool --format claude` MUST exit 2 on destructive command
+        let mut hook_child = Command::new(faraday_bin)
+            .args(["hook", "pre-tool", "--format", "claude"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        hook_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"tool_input":{"command":"git reset --hard HEAD"}}"#)
+            .map_err(|e| e.to_string())?;
+        let hook_out = hook_child.wait_with_output().map_err(|e| e.to_string())?;
+        if hook_out.status.code() != Some(2) {
+            return Err(format!("CLI hook pre-tool did not exit 2 on block (got {:?})", hook_out.status.code()));
+        }
+
+        // 8f. Live CLI `faraday approve` detached from controlling TTY (setsid) MUST exit 103
+        let mut app_cmd = Command::new(faraday_bin);
+        app_cmd
+            .args(["approve", "--action", "selftest"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                app_cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let out_app = app_cmd.output().map_err(|e| e.to_string())?;
+        if out_app.status.code() != Some(EXIT_FAIL_CLOSED) {
+            return Err(format!("CLI approve detached non-TTY did not exit 103 (got {:?})", out_app.status.code()));
+        }
+
+        Ok("missing bwrap, sbx v0.54.0, bad policy, non-TTY override & approve all exited 103; hook pre-tool exited 2".to_string())
     }));
 
     // -------------------------------------------------------------------------
@@ -570,34 +631,49 @@ for line in sys.stdin:
             let _ = s.write_all(resp.as_bytes()).await;
         }
     });
-    let pkg_res = check_package_cooldown(
-        PackageManager::Npm,
-        "slopsquat-demo",
-        Some("0.0.1"),
-        Some(&format!("http://{reg_addr}")),
-        7,
-    )
-    .await;
+    let reg_url = format!("http://{reg_addr}");
+    let out_pkg_age = Command::new(faraday_bin)
+        .args([
+            "pkg",
+            "--min-age-days",
+            "7",
+            "--registry-url",
+            &reg_url,
+            "--",
+            "npm",
+            "install",
+            "slopsquat-demo@0.0.1",
+        ])
+        .output()
+        .expect("run faraday pkg age check");
     let _ = reg_srv.await;
-    let script_blocked = enforce_ignore_scripts(
-        PackageManager::Npm,
-        &["install".to_string(), "--ignore-scripts=false".to_string()],
-    )
-    .is_err();
+    let out_pkg_scripts = Command::new(faraday_bin)
+        .args(["pkg", "--", "npm", "install", "--ignore-scripts", "false"])
+        .output()
+        .expect("run faraday pkg scripts check");
+    let age_stderr = String::from_utf8_lossy(&out_pkg_age.stderr);
 
-    checks.push(match pkg_res {
-        Ok(res) if !res.allowed && script_blocked => SelftestCheck {
+    checks.push(if out_pkg_age.status.code() == Some(EXIT_FAIL_CLOSED)
+        && age_stderr.contains("cooldown")
+        && out_pkg_scripts.status.code() == Some(EXIT_FAIL_CLOSED)
+    {
+        SelftestCheck {
             id: 9,
             name: "Supply-Chain Slopsquat & postinstall Block".to_string(),
             passed: true,
-            detail: "2-day-old package rejected by 7-day cooldown AND --ignore-scripts=false blocked".to_string(),
-        },
-        other => SelftestCheck {
+            detail: "live CLI `faraday pkg` rejected 2-day-old package (exit 103) AND `--ignore-scripts false` (exit 103)".to_string(),
+        }
+    } else {
+        SelftestCheck {
             id: 9,
             name: "Supply-Chain Slopsquat & postinstall Block".to_string(),
             passed: false,
-            detail: format!("unexpected pkg result: {other:?} script_blocked={script_blocked}"),
-        },
+            detail: format!(
+                "unexpected CLI pkg result: age_rc={:?} stderr={age_stderr} scripts_rc={:?}",
+                out_pkg_age.status.code(),
+                out_pkg_scripts.status.code()
+            ),
+        }
     });
 
     // -------------------------------------------------------------------------
