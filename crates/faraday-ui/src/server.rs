@@ -8,7 +8,7 @@ use faraday_hooks::{
 };
 use faraday_sandbox::dry_run_summary;
 use faraday_wire::tls_inspection_status;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
@@ -154,40 +154,46 @@ pub async fn start_ui_server(
 }
 
 async fn read_body_limited(req: Request<Incoming>, limit: usize) -> std::result::Result<Vec<u8>, String> {
-    let body = req.into_body();
-    let collected = body
+    let limited = Limited::new(req.into_body(), limit);
+    let collected = limited
         .collect()
         .await
-        .map_err(|e| format!("failed to read request body: {e}"))?;
-    let bytes = collected.to_bytes();
-    if bytes.len() > limit {
-        return Err(format!("request body exceeds {limit} byte limit"));
-    }
-    Ok(bytes.to_vec())
+        .map_err(|e| format!("request body rejected or exceeds {limit} byte limit: {e}"))?;
+    Ok(collected.to_bytes().to_vec())
 }
 
 async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<RespBody> {
-    // 1. DNS-rebinding defense: validate Host header on every request
-    if let Some(host_val) = req.headers().get(HOST) {
-        let host_str = host_val.to_str().unwrap_or("");
-        if !is_allowed_host(host_str, state.port) {
-            return json_response(
-                StatusCode::FORBIDDEN,
-                json!({ "error": "DNS rebinding blocked: invalid Host header" }),
-            );
-        }
+    // 1. DNS-rebinding defense: require EXACTLY ONE valid loopback Host header.
+    let host_headers: Vec<_> = req.headers().get_all(HOST).iter().collect();
+    if host_headers.len() != 1 {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "DNS rebinding blocked: missing or duplicate Host header" }),
+        );
+    }
+    let host_str = host_headers[0].to_str().unwrap_or("");
+    if !is_allowed_host(host_str, state.port) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": "DNS rebinding blocked: invalid Host header" }),
+        );
     }
 
-    // 2. CSRF defense: validate Origin header on state-changing POST requests
+    // 2. CSRF defense: require valid loopback Origin header on all POST requests.
     if req.method() == Method::POST {
-        if let Some(orig) = req.headers().get(ORIGIN) {
-            let orig_str = orig.to_str().unwrap_or("");
-            if !is_allowed_origin(orig_str, state.port) {
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    json!({ "error": "CSRF blocked: cross-origin POST rejected" }),
-                );
-            }
+        let origin_headers: Vec<_> = req.headers().get_all(ORIGIN).iter().collect();
+        if origin_headers.len() != 1 {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "CSRF blocked: missing or duplicate Origin header on POST" }),
+            );
+        }
+        let orig_str = origin_headers[0].to_str().unwrap_or("");
+        if !is_allowed_origin(orig_str, state.port) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "CSRF blocked: cross-origin POST rejected" }),
+            );
         }
     }
 
@@ -372,6 +378,13 @@ async fn handle_hook_test(req: Request<Incoming>) -> Response<RespBody> {
 }
 
 async fn handle_run_selftest(state: Arc<UiState>) -> Response<RespBody> {
+    struct RunningGuard(Arc<Mutex<bool>>);
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+    }
+
     {
         let mut running = state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
         if *running {
@@ -382,12 +395,11 @@ async fn handle_run_selftest(state: Arc<UiState>) -> Response<RespBody> {
         }
         *running = true;
     }
+    // Always resets `selftest_running` even if the HTTP client disconnects mid-request!
+    let _guard = RunningGuard(Arc::clone(&state.selftest_running));
 
     let report = (state.selftest_fn)().await;
-    {
-        *state.last_selftest.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-        *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    }
+    *state.last_selftest.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
     json_response(StatusCode::OK, serde_json::to_value(report).unwrap_or(Value::Null))
 }
 
@@ -523,17 +535,32 @@ mod tests {
         assert!(mdm.contains("claude-code"));
         assert!(mdm.contains("agent-plugins-1.1.0"));
 
-        // 8. Policy validation API catches invalid schema
+        // 8. Policy validation API catches invalid schema (with valid Origin)
         let bad_yaml = r#"{"yaml":"version: 99\n"}"#;
         let pol = http_raw(
             addr,
             &format!(
-                "POST /api/policy/validate HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_yaml}",
+                "POST /api/policy/validate HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_yaml}",
                 bad_yaml.len()
             ),
         )
         .await;
         assert!(pol.contains("\"valid\":false"), "got {pol}");
+
+        // 9. Missing Origin on POST rejected (fail-closed CSRF)
+        let no_orig = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(no_orig.starts_with("HTTP/1.1 403"), "got {no_orig}");
+
+        // 10. Missing Host header rejected (fail-closed DNS rebinding)
+        let no_host = http_raw(addr, "GET /api/overview HTTP/1.1\r\nConnection: close\r\n\r\n").await;
+        assert!(no_host.starts_with("HTTP/1.1 403"), "got {no_host}");
 
         handle.abort();
     }

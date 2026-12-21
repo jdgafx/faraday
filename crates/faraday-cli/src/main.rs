@@ -296,12 +296,21 @@ enum MdmCmd {
 /// Execute `faraday selftest --json` in an isolated child process so TUI/UI never mutate
 /// their own process environment (`HOME`, `SSH_AUTH_SOCK`) or starve Tokio worker threads.
 async fn run_selftest_subprocess(bin: &Path) -> faraday_core::SelftestReport {
-    match tokio::process::Command::new(bin)
-        .args(["selftest", "--json"])
-        .output()
-        .await
-    {
-        Ok(out) => serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["selftest", "--json"]).kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await {
+        Err(_) => faraday_core::SelftestReport {
+            total: 1,
+            passed: 0,
+            failed: 1,
+            checks: vec![faraday_core::SelftestCheck {
+                id: 0,
+                name: "Selftest Timeout".to_string(),
+                passed: false,
+                detail: "faraday selftest --json exceeded 60s timeout and was killed".to_string(),
+            }],
+        },
+        Ok(Ok(out)) => serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             faraday_core::SelftestReport {
                 total: 1,
                 passed: 0,
@@ -318,7 +327,7 @@ async fn run_selftest_subprocess(bin: &Path) -> faraday_core::SelftestReport {
                 }],
             }
         }),
-        Err(e) => faraday_core::SelftestReport {
+        Ok(Err(e)) => faraday_core::SelftestReport {
             total: 1,
             passed: 0,
             failed: 1,

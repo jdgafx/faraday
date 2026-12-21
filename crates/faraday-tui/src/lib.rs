@@ -29,8 +29,10 @@ impl TerminalGuard {
         enable_raw_mode()
             .map_err(|e| FaradayError::fail_closed(format!("failed to enable raw mode: {e}")))?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)
-            .map_err(|e| FaradayError::fail_closed(format!("failed to enter alt screen: {e}")))?;
+        if let Err(e) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(FaradayError::fail_closed(format!("failed to enter alt screen: {e}")));
+        }
         Ok(Self)
     }
 }

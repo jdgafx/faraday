@@ -907,6 +907,7 @@
       ['Trifecta', bc.lethal_trifecta || 0],
       ['Hooks', bc.hooks || 0],
       ['Budget', bc.budget || 0],
+      ['Other', bc.other || 0],
     ];
     const maxCat = Math.max(1, ...cats.map(c => c[1]));
     $('cat-container').innerHTML = cats.map(([name, cnt]) => {
@@ -1136,6 +1137,7 @@
     try {
       const res = await fetch('/api/selftest', { method: 'POST' });
       const rep = await res.json();
+      if (!res.ok) throw new Error(rep.error || `HTTP ${res.status}`);
       renderSelftest(rep);
     } catch (e) {
       $('st-badge').className = 'status-pill err';
@@ -1163,6 +1165,10 @@
       body: JSON.stringify({ mode: state.hookMode, input: $('hook-input').value })
     });
     const data = await res.json();
+    if (!res.ok) {
+      $('hook-result').innerHTML = `<div class="err-banner">HTTP ${esc(res.status)}: ${esc(data.error || 'request rejected')}</div>`;
+      return;
+    }
     const allow = data.decision?.allow;
     const cls = allow ? 'ok-banner' : 'err-banner';
     const label = allow ? 'ALLOW' : (state.hookMode === 'post' ? 'REDACT' : 'BLOCK');

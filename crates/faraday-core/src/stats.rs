@@ -94,7 +94,79 @@ const MAX_RECENT: usize = 200;
 const BUCKET_COUNT: usize = 12;
 const BUCKET_SECS: i64 = 5;
 
-fn read_jsonl_lines<T: for<'de> Deserialize<'de>>(paths: &[PathBuf]) -> (Vec<T>, Vec<String>) {
+fn read_receipts_strict(paths: &[PathBuf]) -> (Vec<SignedReceipt>, usize, Vec<String>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut malformed_count = 0usize;
+    let mut parse_errors = Vec::new();
+    let mut read_paths = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(path) {
+            read_paths.push(path.display().to_string());
+            for (line_idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<SignedReceipt>(t) {
+                    Ok(parsed) => items.push(parsed),
+                    Err(e) => {
+                        malformed_count += 1;
+                        if parse_errors.len() < 25 {
+                            parse_errors.push(format!("{}:{}: malformed JSON receipt: {e}", path.display(), line_idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (items, malformed_count, parse_errors, read_paths)
+}
+
+fn verify_receipt_batch(
+    receipts: &[SignedReceipt],
+    malformed_count: usize,
+    mut errors: Vec<String>,
+    signing_pubkey_hex: Option<&str>,
+) -> Option<VerificationReport> {
+    let total = receipts.len() + malformed_count;
+    if total == 0 {
+        return None;
+    }
+    // Fail-closed: receipts present without a pinned `keys/signing.pub` cannot be trusted!
+    if signing_pubkey_hex.is_none() {
+        errors.push("missing keys/signing.pub: cannot pin Ed25519 key (fail-closed)".to_string());
+        return Some(VerificationReport {
+            total_receipts: total,
+            valid_receipts: 0,
+            invalid_receipts: total,
+            errors,
+        });
+    }
+    let mut valid = 0usize;
+    let mut invalid = malformed_count;
+    for (idx, r) in receipts.iter().enumerate() {
+        match verify_receipt(r, signing_pubkey_hex) {
+            Ok(()) => valid += 1,
+            Err(e) => {
+                invalid += 1;
+                if errors.len() < 25 {
+                    errors.push(format!("receipt #{}: {e}", idx + 1));
+                }
+            }
+        }
+    }
+    Some(VerificationReport {
+        total_receipts: total,
+        valid_receipts: valid,
+        invalid_receipts: invalid,
+        errors,
+    })
+}
+
+fn read_ocsf_lines(paths: &[PathBuf]) -> (Vec<OcsfEvent>, Vec<String>) {
     let mut items = Vec::new();
     let mut read_paths = Vec::new();
     for path in paths {
@@ -108,7 +180,7 @@ fn read_jsonl_lines<T: for<'de> Deserialize<'de>>(paths: &[PathBuf]) -> (Vec<T>,
                 if t.is_empty() {
                     continue;
                 }
-                if let Ok(parsed) = serde_json::from_str::<T>(t) {
+                if let Ok(parsed) = serde_json::from_str::<OcsfEvent>(t) {
                     items.push(parsed);
                 }
             }
@@ -133,8 +205,9 @@ pub fn collect_live_telemetry_at(faraday_home: &Path, now: DateTime<Utc>) -> Liv
         faraday_home.join("receipts.jsonl"),
     ];
 
-    let (mut events, ocsf_paths_read) = read_jsonl_lines::<OcsfEvent>(&ocsf_candidates);
-    let (mut receipts, receipt_paths_read) = read_jsonl_lines::<SignedReceipt>(&receipt_candidates);
+    let (mut events, ocsf_paths_read) = read_ocsf_lines(&ocsf_candidates);
+    let (mut receipts, malformed_receipts, receipt_parse_errors, receipt_paths_read) =
+        read_receipts_strict(&receipt_candidates);
 
     let total_events = events.len();
     let mut blocked_events = 0usize;
@@ -178,30 +251,12 @@ pub fn collect_live_telemetry_at(faraday_home: &Path, now: DateTime<Utc>) -> Liv
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let receipt_verification = if receipts.is_empty() {
-        None
-    } else {
-        let mut valid = 0usize;
-        let mut invalid = 0usize;
-        let mut errors = Vec::new();
-        for (idx, r) in receipts.iter().enumerate() {
-            match verify_receipt(r, signing_pubkey_hex.as_deref()) {
-                Ok(()) => valid += 1,
-                Err(e) => {
-                    invalid += 1;
-                    if errors.len() < 10 {
-                        errors.push(format!("receipt #{}: {e}", idx + 1));
-                    }
-                }
-            }
-        }
-        Some(VerificationReport {
-            total_receipts: receipts.len(),
-            valid_receipts: valid,
-            invalid_receipts: invalid,
-            errors,
-        })
-    };
+    let receipt_verification = verify_receipt_batch(
+        &receipts,
+        malformed_receipts,
+        receipt_parse_errors,
+        signing_pubkey_hex.as_deref(),
+    );
 
     // Sort newest first & cap to MAX_RECENT
     events.sort_by(|a, b| b.time.cmp(&a.time));
@@ -230,37 +285,26 @@ pub fn collect_live_telemetry_at(faraday_home: &Path, now: DateTime<Utc>) -> Liv
 }
 
 /// Convenience helper for verifying all receipts across `<home>/audit/receipts.jsonl` and `<home>/receipts.jsonl`.
+/// Counts malformed JSONL lines as invalid and fails closed when `keys/signing.pub` is missing.
 pub fn verify_home_receipts(faraday_home: &Path) -> VerificationReport {
     let receipt_candidates = vec![
         faraday_home.join("audit/receipts.jsonl"),
         faraday_home.join("receipts.jsonl"),
     ];
-    let (receipts, _) = read_jsonl_lines::<SignedReceipt>(&receipt_candidates);
+    let (receipts, malformed, parse_errors, _) = read_receipts_strict(&receipt_candidates);
     let pubkey = fs::read_to_string(faraday_home.join("keys/signing.pub"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut valid = 0usize;
-    let mut invalid = 0usize;
-    let mut errors = Vec::new();
-    for (idx, r) in receipts.iter().enumerate() {
-        match verify_receipt(r, pubkey.as_deref()) {
-            Ok(()) => valid += 1,
-            Err(e) => {
-                invalid += 1;
-                if errors.len() < 25 {
-                    errors.push(format!("receipt #{}: {e}", idx + 1));
-                }
-            }
-        }
-    }
-    VerificationReport {
-        total_receipts: receipts.len(),
-        valid_receipts: valid,
-        invalid_receipts: invalid,
-        errors,
-    }
+    verify_receipt_batch(&receipts, malformed, parse_errors, pubkey.as_deref()).unwrap_or(
+        VerificationReport {
+            total_receipts: 0,
+            valid_receipts: 0,
+            invalid_receipts: 0,
+            errors: Vec::new(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -320,5 +364,18 @@ mod tests {
         assert_eq!(ver.total_receipts, 1);
         assert_eq!(ver.valid_receipts, 1);
         assert_eq!(ver.invalid_receipts, 0);
+
+        // Malformed line in receipts.jsonl MUST be counted as invalid (fail-closed)
+        fs::write(&rec_path, format!("{}{{corrupt json\n", fs::read_to_string(&rec_path).unwrap())).unwrap();
+        let ver_bad = verify_home_receipts(dir.path());
+        assert_eq!(ver_bad.total_receipts, 2);
+        assert_eq!(ver_bad.valid_receipts, 1);
+        assert_eq!(ver_bad.invalid_receipts, 1);
+
+        // Missing signing.pub MUST fail closed (invalid == total)
+        fs::remove_file(dir.path().join("keys/signing.pub")).unwrap();
+        let ver_nopub = verify_home_receipts(dir.path());
+        assert_eq!(ver_nopub.valid_receipts, 0);
+        assert_eq!(ver_nopub.invalid_receipts, 2);
     }
 }
