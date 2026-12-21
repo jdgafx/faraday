@@ -53,6 +53,7 @@ pub struct DryRunReport {
     pub stripped_env_allowlist: Vec<String>,
     pub unset_sockets: Vec<String>,
     pub network_mode: String,
+    pub pid_limit_note: String,
 }
 
 /// Tracks empty stub files/dirs temporarily created on the host so `bwrap --ro-bind`
@@ -79,6 +80,8 @@ impl Drop for StubGuard {
 
 pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
@@ -89,6 +92,7 @@ pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "umount2",
     "pivot_root",
     "unshare",
+    "setns",
     "bpf",
     "kexec_load",
 ];
@@ -279,6 +283,7 @@ pub fn build_dry_run_report(
         stripped_env_allowlist: policy.env.strip_all_except.clone(),
         unset_sockets: policy.env.unset_sockets.clone(),
         network_mode: format!("{:?}", policy.network.mode),
+        pid_limit_note: "unprivileged Linux RLIMIT_NPROC is UID-global; per-sandbox PID cap requires cgroup v2 pids.max or root `faraday contain`".to_string(),
     })
 }
 
@@ -310,24 +315,39 @@ pub fn run_linux_sandbox(
         .map(PathBuf::from)
         .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
 
-    let tmp_state = tempfile::tempdir()
-        .map_err(|e| FaradayError::fail_closed(format!("failed to create sandbox temp dir: {e}")))?;
-    let empty_ro_file = tmp_state.path().join("empty_ro_file");
+    // Keep sentinel files in a SEPARATE host TempDir that is NEVER bind-mounted as a directory
+    // into the sandbox (prevents same-UID chmod/writes against secret_mask_000 or empty_ro_file).
+    let sentinel_dir = tempfile::tempdir()
+        .map_err(|e| FaradayError::fail_closed(format!("failed to create sentinel temp dir: {e}")))?;
+    let empty_ro_file = sentinel_dir.path().join("empty_ro_file");
     File::create(&empty_ro_file)?;
     fs::set_permissions(&empty_ro_file, fs::Permissions::from_mode(0o444))?;
 
-    let empty_ro_dir = tmp_state.path().join("empty_ro_dir");
+    let empty_ro_dir = sentinel_dir.path().join("empty_ro_dir");
     fs::create_dir_all(&empty_ro_dir)?;
     fs::set_permissions(&empty_ro_dir, fs::Permissions::from_mode(0o555))?;
 
-    let sentinel_000 = tmp_state.path().join("secret_mask_000");
+    let sentinel_000 = sentinel_dir.path().join("secret_mask_000");
     File::create(&sentinel_000)?;
     fs::set_permissions(&sentinel_000, fs::Permissions::from_mode(0o000))?;
 
+    // Separate TempDir exclusively for inner_spec.json (read + unlinked by _exec-inner before agent runs).
+    let spec_dir = tempfile::tempdir()
+        .map_err(|e| FaradayError::fail_closed(format!("failed to create spec temp dir: {e}")))?;
+
     let sandbox_run_dir = PathBuf::from("/run/faraday");
     let sandbox_self = sandbox_run_dir.join("bin/faraday");
-    let spec_host_path = tmp_state.path().join("inner_spec.json");
+    let spec_host_path = spec_dir.path().join("inner_spec.json");
     let sandbox_spec_path = sandbox_run_dir.join("spec/inner_spec.json");
+
+    if let Some(ca_path) = ssl_cert_file {
+        if !ca_path.is_file() {
+            return Err(FaradayError::fail_closed(format!(
+                "configured SSL CA cert '{}' does not exist",
+                ca_path.display()
+            )));
+        }
+    }
 
     let spec = InnerSpec {
         workspace_root: workspace_root.to_path_buf(),
@@ -408,19 +428,37 @@ pub fn run_linux_sandbox(
                             }
                         }
                         for p in to_create.into_iter().rev() {
-                            if fs::create_dir(&p).is_ok() {
-                                stub_guard.created_paths.push(p);
-                            }
+                            fs::create_dir(&p).map_err(|e| {
+                                FaradayError::fail_closed(format!(
+                                    "failed to create RO parent stub '{}': {e}",
+                                    p.display()
+                                ))
+                            })?;
+                            stub_guard.created_paths.push(p);
                         }
+                    } else {
+                        return Err(FaradayError::fail_closed(format!(
+                            "protected subpath '{sub}' escapes workspace root"
+                        )));
                     }
                 }
                 if parent.exists() {
                     if looks_like_file_subpath(&sub) {
-                        if File::create(&abs).is_ok() {
-                            stub_guard.created_paths.push(abs.clone());
-                            cmd.arg("--ro-bind").arg(&empty_ro_file).arg(&abs);
-                        }
-                    } else if fs::create_dir(&abs).is_ok() {
+                        File::create(&abs).map_err(|e| {
+                            FaradayError::fail_closed(format!(
+                                "failed to create RO file stub '{}': {e}",
+                                abs.display()
+                            ))
+                        })?;
+                        stub_guard.created_paths.push(abs.clone());
+                        cmd.arg("--ro-bind").arg(&empty_ro_file).arg(&abs);
+                    } else {
+                        fs::create_dir(&abs).map_err(|e| {
+                            FaradayError::fail_closed(format!(
+                                "failed to create RO dir stub '{}': {e}",
+                                abs.display()
+                            ))
+                        })?;
                         stub_guard.created_paths.push(abs.clone());
                         cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&abs);
                     }
@@ -435,22 +473,28 @@ pub fn run_linux_sandbox(
         cmd.arg("--ro-bind").arg(&sentinel_000).arg(&secret_path);
     }
 
-    // Mount Faraday runtime helper, ephemeral spec, optional wire UDS, and optional CA cert.
+    // Mount Faraday runtime helper (RO), ephemeral spec dir (RW only for _exec-inner unlink),
+    // optional wire UDS, and optional CA cert (RO).
     cmd.arg("--ro-bind").arg(&self_exe).arg(&sandbox_self);
-    cmd.arg("--bind").arg(tmp_state.path()).arg(sandbox_run_dir.join("spec"));
+    cmd.arg("--bind").arg(spec_dir.path()).arg(sandbox_run_dir.join("spec"));
     if let Some(sock_path) = wire_sock_path {
-        if let Some(sock_dir) = sock_path.parent() {
-            cmd.arg("--ro-bind")
-                .arg(sock_dir)
-                .arg(sandbox_run_dir.join("wire"));
+        let sock_dir = sock_path.parent().ok_or_else(|| {
+            FaradayError::fail_closed("wire_sock_path missing parent directory")
+        })?;
+        if !sock_path.exists() {
+            return Err(FaradayError::fail_closed(format!(
+                "wire UDS socket '{}' does not exist",
+                sock_path.display()
+            )));
         }
+        cmd.arg("--ro-bind")
+            .arg(sock_dir)
+            .arg(sandbox_run_dir.join("wire"));
     }
     if let Some(ca_path) = ssl_cert_file {
-        if ca_path.exists() {
-            cmd.arg("--ro-bind")
-                .arg(ca_path)
-                .arg(sandbox_run_dir.join("ca/ca.pem"));
-        }
+        cmd.arg("--ro-bind")
+            .arg(ca_path)
+            .arg(sandbox_run_dir.join("ca/ca.pem"));
     }
 
     cmd.arg("--chdir").arg(workspace_root);
@@ -494,8 +538,12 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
         .map_err(|e| FaradayError::fail_closed(format!("failed to read inner spec: {e}")))?;
     let spec: InnerSpec = serde_json::from_slice(&raw)
         .map_err(|e| FaradayError::fail_closed(format!("failed to parse inner spec: {e}")))?;
-    // Immediately remove spec file containing HMAC key before agent runs!
-    let _ = fs::remove_file(spec_path);
+    // Immediately remove spec file containing HMAC key before agent runs — fail closed on error!
+    fs::remove_file(spec_path).map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to unlink inner_spec.json containing HMAC key: {e}"
+        ))
+    })?;
 
     let mut proxy_port: Option<u16> = None;
     if spec.network_mode == NetworkMode::ProxyOnly {
@@ -516,8 +564,8 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
         }
     }
 
-    // Write agent-visible sanitized spec (WITHOUT HMAC key!) for `_exec-agent`.
-    let agent_spec_path = spec_path.with_file_name("agent_spec.json");
+    // Write agent-visible sanitized spec (WITHOUT HMAC key!) into /tmp (so /run/faraday stays RO).
+    let agent_spec_path = PathBuf::from(format!("/tmp/.faraday_agent_spec_{}.json", std::process::id()));
     let mut agent_spec = spec.clone();
     agent_spec.bridge_hmac_key_hex.clear();
     if let Some(port) = proxy_port {
@@ -536,7 +584,12 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
                 .push(("SSL_CERT_FILE".to_string(), ca.display().to_string()));
         }
     }
-    fs::write(&agent_spec_path, serde_json::to_vec(&agent_spec).unwrap())?;
+    fs::write(
+        &agent_spec_path,
+        serde_json::to_vec(&agent_spec)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to encode agent spec: {e}")))?,
+    )?;
+    fs::set_permissions(&agent_spec_path, fs::Permissions::from_mode(0o600))?;
 
     let self_exe = std::env::current_exe()
         .map_err(|e| FaradayError::fail_closed(format!("failed to get self exe: {e}")))?;
@@ -566,7 +619,9 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
         .map_err(|e| FaradayError::fail_closed(format!("failed to read agent spec: {e}")))?;
     let spec: InnerSpec = serde_json::from_slice(&raw)
         .map_err(|e| FaradayError::fail_closed(format!("failed to parse agent spec: {e}")))?;
-    let _ = fs::remove_file(agent_spec_path);
+    fs::remove_file(agent_spec_path).map_err(|e| {
+        FaradayError::fail_closed(format!("failed to unlink agent spec file: {e}"))
+    })?;
 
     let mut cmd = Command::new(&command[0]);
     if command.len() > 1 {
@@ -594,7 +649,7 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
 
     // Apply PR_SET_NO_NEW_PRIVS, resource limits, Landlock, and seccomp-bpf
     apply_no_new_privs()?;
-    apply_memory_limit(spec.max_memory_mb);
+    apply_memory_limit(spec.max_memory_mb)?;
     if spec.enforce_landlock {
         apply_landlock(&spec.workspace_root, &spec.run_dir)?;
     }
@@ -611,20 +666,39 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
 
 fn run_net_bridge(listener: TcpListener, wire_sock: PathBuf, hmac_key: Arc<Vec<u8>>) {
     for incoming in listener.incoming() {
-        let Ok(client) = incoming else {
-            continue;
+        let client = match incoming {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[faraday _net-bridge] accept error: {e}");
+                continue;
+            }
         };
         let sock = wire_sock.clone();
         let key = Arc::clone(&hmac_key);
         thread::spawn(move || {
-            let _ = handle_bridge_conn(client, &sock, &key);
+            if let Err(e) = handle_bridge_conn(client, &sock, &key) {
+                eprintln!("[faraday _net-bridge] bridge connection closed with error: {e}");
+            }
         });
     }
 }
 
-fn handle_bridge_conn(client: TcpStream, wire_sock: &Path, hmac_key: &[u8]) -> io::Result<()> {
+fn handle_bridge_conn(mut client: TcpStream, wire_sock: &Path, hmac_key: &[u8]) -> io::Result<()> {
     let peer = client.peer_addr()?;
-    let (exe_name, pid) = identify_local_peer(&peer).unwrap_or_else(|| ("unknown".to_string(), 0));
+    // Fail closed: NEVER sign an "unknown" PID 0 preamble when peer attribution fails!
+    let Some((exe_name, pid)) = identify_local_peer(&peer) else {
+        let body = r#"{"error":"faraday_bridge_blocked","status":403,"reason":"peer process attribution failed (fail-closed)"}"#;
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client.write_all(resp.as_bytes());
+        let _ = client.flush();
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unattributable peer {peer}"),
+        ));
+    };
 
     let msg = format!("v1|{exe_name}|{pid}");
     let mut mac =
@@ -723,17 +797,38 @@ fn apply_no_new_privs() -> Result<()> {
     Ok(())
 }
 
-fn apply_memory_limit(max_memory_mb: u64) {
+fn apply_memory_limit(max_memory_mb: u64) -> Result<()> {
     // Use RLIMIT_DATA (heap/data segment) so interpreters/runtimes that reserve large
     // virtual address spaces (Node/Python/Rust) continue to start reliably.
-    let bytes = max_memory_mb.saturating_mul(1024 * 1024);
-    let rlim = libc::rlimit {
-        rlim_cur: bytes,
-        rlim_max: bytes,
+    let requested = max_memory_mb.saturating_mul(1024 * 1024);
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
     };
-    unsafe {
-        let _ = libc::setrlimit(libc::RLIMIT_DATA, &rlim);
+    let get_rc = unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut current) };
+    if get_rc != 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "getrlimit(RLIMIT_DATA) failed: {}",
+            io::Error::last_os_error()
+        )));
     }
+    let effective_max = if current.rlim_max == libc::RLIM_INFINITY {
+        requested
+    } else {
+        requested.min(current.rlim_max)
+    };
+    let rlim = libc::rlimit {
+        rlim_cur: effective_max,
+        rlim_max: effective_max,
+    };
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_DATA, &rlim) };
+    if rc != 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "setrlimit(RLIMIT_DATA, {effective_max}) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 #[repr(C)]
@@ -858,11 +953,16 @@ fn apply_landlock(workspace_root: &Path, run_dir: &Path) -> Result<()> {
     ] {
         add_path(Path::new(ro), ro_access)?;
     }
-    // Read-write device essentials, /tmp, workspace, and /run/faraday (for UDS/CA)
+    // Read-write device essentials, /tmp, workspace; /run/faraday itself is RO,
+    // and only /run/faraday/wire gets write access for UDS socket connect.
     add_path(Path::new("/dev"), rw_access)?;
     add_path(Path::new("/tmp"), rw_access)?;
     add_path(workspace_root, rw_access)?;
-    add_path(run_dir, ro_access | ACCESS_WRITE_FILE)?;
+    add_path(run_dir, ro_access)?;
+    let wire_dir = run_dir.join("wire");
+    if wire_dir.exists() {
+        add_path(&wire_dir, ro_access | ACCESS_WRITE_FILE)?;
+    }
 
     let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
     unsafe { libc::close(ruleset_fd) };
@@ -900,29 +1000,24 @@ const BPF_RET: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
-fn blocked_syscall_numbers() -> Vec<u32> {
+fn expected_audit_arch() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
-        vec![
-            libc::SYS_ptrace as u32,
-            425, // io_uring_setup
-            426, // io_uring_enter
-            427, // io_uring_register
-            libc::SYS_keyctl as u32,
-            libc::SYS_add_key as u32,
-            libc::SYS_request_key as u32,
-            libc::SYS_mount as u32,
-            libc::SYS_umount2 as u32,
-            libc::SYS_pivot_root as u32,
-            libc::SYS_unshare as u32,
-            libc::SYS_bpf as u32,
-            libc::SYS_kexec_load as u32,
-        ]
+        0xC000_003E // AUDIT_ARCH_X86_64
     }
     #[cfg(target_arch = "aarch64")]
     {
+        0xC000_00B7 // AUDIT_ARCH_AARCH64
+    }
+}
+
+fn blocked_syscall_numbers() -> Vec<u32> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
         vec![
             libc::SYS_ptrace as u32,
+            libc::SYS_process_vm_readv as u32,
+            libc::SYS_process_vm_writev as u32,
             425, // io_uring_setup
             426, // io_uring_enter
             427, // io_uring_register
@@ -933,19 +1028,41 @@ fn blocked_syscall_numbers() -> Vec<u32> {
             libc::SYS_umount2 as u32,
             libc::SYS_pivot_root as u32,
             libc::SYS_unshare as u32,
+            libc::SYS_setns as u32,
             libc::SYS_bpf as u32,
             libc::SYS_kexec_load as u32,
         ]
     }
 }
 
-/// Install a classic `seccomp-bpf` filter returning `EPERM` on dangerous escape syscalls.
+/// Install a classic `seccomp-bpf` filter verifying `seccomp_data.arch` (blocks 32-bit
+/// compat ABI syscall bypasses) and returning `EPERM` on dangerous escape syscalls.
 fn apply_seccomp_bpf() -> Result<()> {
     let blocked = blocked_syscall_numbers();
     let eperm_ret = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
-    let mut filter: Vec<SockFilter> = Vec::with_capacity(blocked.len() * 2 + 2);
+    let mut filter: Vec<SockFilter> = Vec::with_capacity(blocked.len() * 2 + 5);
 
-    // Load syscall number from struct seccomp_data.nr (offset 0)
+    // 1. Validate architecture: load struct seccomp_data.arch (offset 4)
+    filter.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 4,
+    });
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: expected_audit_arch(),
+    });
+    filter.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: eperm_ret,
+    });
+
+    // 2. Load syscall number from struct seccomp_data.nr (offset 0)
     filter.push(SockFilter {
         code: BPF_LD | BPF_W | BPF_ABS,
         jt: 0,

@@ -317,12 +317,13 @@ impl Policy {
         if self.network.mode == NetworkMode::DenyAll {
             return Err("network mode is deny-all".to_string());
         }
-        let host_lc = host.to_ascii_lowercase();
+        let norm_path = normalize_http_path(path)?;
+        let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
         let method_uc = method.to_ascii_uppercase();
         let tool_lc = peer_tool.to_ascii_lowercase();
 
         for rule in &self.network.rules {
-            let rule_host = rule.host.to_ascii_lowercase();
+            let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
             let host_matches = if let Some(suffix) = rule_host.strip_prefix("*.") {
                 host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
             } else {
@@ -350,10 +351,10 @@ impl Policy {
                     let path_ok = rule
                         .write_paths_allow
                         .iter()
-                        .any(|prefix| path.starts_with(prefix));
+                        .any(|prefix| norm_path.starts_with(prefix));
                     if !path_ok {
                         return Err(format!(
-                            "write path '{path}' on host '{host}' not in write_paths_allow"
+                            "write path '{norm_path}' on host '{host}' not in write_paths_allow"
                         ));
                     }
                 }
@@ -364,18 +365,69 @@ impl Policy {
                 && rule
                     .write_paths_allow
                     .iter()
-                    .any(|prefix| path.starts_with(prefix))
+                    .any(|prefix| norm_path.starts_with(prefix))
             {
                 return Ok(());
             }
 
             return Err(format!(
-                "method '{method_uc}' to '{host}{path}' denied by policy (read-only default)"
+                "method '{method_uc}' to '{host}{norm_path}' denied by policy (read-only default)"
             ));
         }
 
         Err(format!("host '{host}' is not in network.rules allowlist"))
     }
+}
+
+/// Normalize an HTTP request path before policy prefix matching to defeat `..`,
+/// `//`, and percent-encoding traversal bypasses (e.g. `/repos/a/pulls/%2e%2e/settings`).
+pub fn normalize_http_path(raw: &str) -> std::result::Result<String, String> {
+    if raw.contains('\0') {
+        return Err("request path contains NUL byte".to_string());
+    }
+    let path_only = raw.split(['?', '#']).next().unwrap_or("/");
+    let decoded = percent_decode_strict(path_only)?;
+    if decoded.contains('\0') {
+        return Err("percent-decoded request path contains NUL byte".to_string());
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+fn percent_decode_strict(input: &str) -> std::result::Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in request path".to_string());
+            }
+            let hi = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "non-UTF8 percent-encoding".to_string())?;
+            let b = u8::from_str_radix(hi, 16)
+                .map_err(|_| "invalid hex in percent-encoding".to_string())?;
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "request path is not valid UTF-8".to_string())
 }
 
 /// Resolve Faraday's state home directory. Precedence:
@@ -445,6 +497,16 @@ network:
             .is_ok());
         assert!(p
             .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/settings")
+            .is_err());
+        // Path traversal bypasses (`..` and `%2e%2e`) MUST be rejected!
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls/../settings")
+            .is_err());
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls/%2e%2e/settings")
+            .is_err());
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls%2f..%2fsettings")
             .is_err());
         assert!(p.effective_read_only_subpaths(false).contains(&"tests".to_string()));
         assert!(!p.effective_read_only_subpaths(true).contains(&"tests".to_string()));

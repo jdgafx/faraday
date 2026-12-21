@@ -7,6 +7,7 @@ use faraday_core::{
     append_ocsf_event, append_receipt, sign_receipt, FaradayError, OcsfEvent, Policy, Result,
 };
 use hmac::{Hmac, Mac};
+use rustls::pki_types::ServerName;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -28,6 +29,15 @@ pub struct WireState {
     pub ocsf_log: PathBuf,
     pub bridge_hmac_key: Vec<u8>,
     pub ca_paths: Option<LocalCaPaths>,
+    /// Optional additional trusted upstream CA PEM (e.g. for local HTTPS integration tests).
+    pub extra_upstream_ca_pem: Option<Vec<u8>>,
+    /// Explicitly allow hostname-only `CONNECT` tunnels without local CA inspection.
+    /// Defaults to `false` (fail-closed) so read-only rules cannot silently tunnel encrypted writes.
+    pub allow_hostname_only_connect: bool,
+    /// Per-request budget charge debited against `policy.limits.max_session_usd`.
+    pub cost_per_request_usd: f64,
+    /// Allow TCP proxy clients when peer attribution fails (defaults to `false`, fail-closed).
+    pub allow_unattributed_tcp: bool,
     pub dns_override: Option<HashMap<String, Vec<IpAddr>>>,
     pub spent_usd: Arc<Mutex<f64>>,
     pub tainted: Arc<Mutex<bool>>,
@@ -44,8 +54,8 @@ impl WireState {
         decision: &str,
         reason: &str,
         payload: &[u8],
-    ) {
-        if let Ok(receipt) = sign_receipt(
+    ) -> Result<()> {
+        let receipt = sign_receipt(
             &self.signing_key,
             &self.session_id,
             event_type,
@@ -54,21 +64,21 @@ impl WireState {
             decision,
             reason,
             payload,
-        ) {
-            let _ = append_receipt(&self.receipt_log, &receipt);
-            let tainted = *self.tainted.lock().unwrap_or_else(|e| e.into_inner());
-            let ocsf = OcsfEvent::new(
-                &self.session_id,
-                event_type,
-                actor_tool,
-                target,
-                decision,
-                reason,
-                tainted,
-                &receipt.sha256_payload,
-            );
-            let _ = append_ocsf_event(&self.ocsf_log, &ocsf);
-        }
+        )?;
+        append_receipt(&self.receipt_log, &receipt)?;
+        let tainted = *self.tainted.lock().unwrap_or_else(|e| e.into_inner());
+        let ocsf = OcsfEvent::new(
+            &self.session_id,
+            event_type,
+            actor_tool,
+            target,
+            decision,
+            reason,
+            tainted,
+            &receipt.sha256_payload,
+        );
+        append_ocsf_event(&self.ocsf_log, &ocsf)?;
+        Ok(())
     }
 
     pub fn verify_peer_preamble(&self, line: &str) -> std::result::Result<(String, u32), String> {
@@ -93,10 +103,13 @@ impl WireState {
     }
 
     pub fn check_budget(&self, estimated_cost_usd: f64) -> std::result::Result<(), String> {
+        if !estimated_cost_usd.is_finite() || estimated_cost_usd < 0.0 {
+            return Err("invalid negative/non-finite request cost".to_string());
+        }
         let mut spent = self.spent_usd.lock().unwrap_or_else(|e| e.into_inner());
         if *spent + estimated_cost_usd > self.policy.limits.max_session_usd {
             return Err(format!(
-                "budget circuit breaker tripped: ${:.2} + ${:.2} > max_session_usd ${:.2}",
+                "budget circuit breaker tripped: ${:.4} + ${:.4} > max_session_usd ${:.4}",
                 *spent, estimated_cost_usd, self.policy.limits.max_session_usd
             ));
         }
@@ -117,7 +130,9 @@ pub async fn serve_uds(sock_path: PathBuf, state: Arc<WireState>) -> Result<toki
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| FaradayError::fail_closed(format!("failed to chmod 0600 wire.sock: {e}")),
+        )?;
     }
 
     let handle = tokio::spawn(async move {
@@ -154,9 +169,32 @@ pub async fn serve_tcp(
                 Ok((stream, peer)) => {
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let tool = identify_tcp_peer_tool(peer.port())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        let _ = handle_http_stream(stream, tool, st).await;
+                        match identify_tcp_peer_tool(peer.port()) {
+                            Some(tool) => {
+                                let _ = handle_http_stream(stream, tool, st).await;
+                            }
+                            None if st.allow_unattributed_tcp => {
+                                let _ = handle_http_stream(stream, "unattributed".to_string(), st).await;
+                            }
+                            None => {
+                                let _ = st.record_event(
+                                    "peer_attribution_block",
+                                    "unknown",
+                                    "tcp-proxy",
+                                    "deny",
+                                    "TCP peer binary attribution failed (fail-closed)",
+                                    b"",
+                                );
+                                let mut s = stream;
+                                let _ = write_http_error(
+                                    &mut s,
+                                    403,
+                                    "Forbidden",
+                                    "TCP peer binary attribution failed (fail-closed)",
+                                )
+                                .await;
+                            }
+                        }
                     });
                 }
                 Err(_) => break,
@@ -223,18 +261,18 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: Arc<WireState>
     let (tool, _pid) = match state.verify_peer_preamble(&preamble) {
         Ok(p) => p,
         Err(reason) => {
-            state.record_event("peer_spoof_block", "unknown", "wire.sock", "deny", &reason, preamble.as_bytes());
+            let _ = state.record_event("peer_spoof_block", "unknown", "wire.sock", "deny", &reason, preamble.as_bytes());
             let mut writer = reader.into_inner();
             let _ = write_http_error(&mut writer, 403, "Forbidden", &reason).await;
             return Ok(());
         }
     };
-    handle_buffered_http(reader, tool, state, true).await
+    handle_buffered_http(reader, tool, state, true, None).await
 }
 
 async fn handle_http_stream(stream: TcpStream, tool: String, state: Arc<WireState>) -> std::io::Result<()> {
     let reader = BufReader::new(Box::new(stream) as Box<dyn AsyncRw>);
-    handle_buffered_http(reader, tool, state, true).await
+    handle_buffered_http(reader, tool, state, true, None).await
 }
 
 async fn handle_buffered_http(
@@ -242,6 +280,7 @@ async fn handle_buffered_http(
     default_tool: String,
     state: Arc<WireState>,
     allow_tls_mitm: bool,
+    upstream_tls: Option<(String, u16)>,
 ) -> std::io::Result<()> {
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).await? == 0 {
@@ -255,7 +294,7 @@ async fn handle_buffered_http(
     let method = req_parts[0].to_string();
     let target = req_parts[1].to_string();
 
-    // Read headers
+    // Read headers (strict Content-Length parsing — never silently coerce to 0!)
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: usize = 0;
     let mut host_header = String::new();
@@ -272,7 +311,19 @@ async fn handle_buffered_http(
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                match val.parse::<usize>() {
+                    Ok(cl) if cl <= 2 * 1024 * 1024 => content_length = cl,
+                    _ => {
+                        let mut inner = reader.into_inner();
+                        return write_http_error(
+                            &mut inner,
+                            400,
+                            "Bad Request",
+                            "invalid or oversized Content-Length header",
+                        )
+                        .await;
+                    }
+                }
             } else if key.eq_ignore_ascii_case("host") {
                 host_header = val.clone();
             }
@@ -280,17 +331,17 @@ async fn handle_buffered_http(
         }
     }
 
-    // Cap body inspection buffer to 2 MiB to prevent OOM
-    let read_len = content_length.min(2 * 1024 * 1024);
-    let mut body = vec![0u8; read_len];
-    if read_len > 0 {
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
         reader.read_exact(&mut body).await?;
     }
 
     let tool = default_tool;
-
-    // Parse destination host, port, and path
-    let (host, port, path, is_connect) = parse_target(&method, &target, &host_header);
+    let (mut host, mut port, path, is_connect) = parse_target(&method, &target, &host_header);
+    if let Some((ref tls_h, tls_p)) = upstream_tls {
+        host = tls_h.clone();
+        port = tls_p;
+    }
 
     // 1. PRE-DNS OUTBOUND DLP SCAN (runs BEFORE any DNS lookup or TCP connect!)
     let mut scan_buf = String::new();
@@ -311,22 +362,52 @@ async fn handle_buffered_http(
             "pre-DNS DLP blocked secret exfiltration ({})",
             rule_ids.join(", ")
         );
-        state.record_event("dlp_block", &tool, &host, "deny", &reason, scan_buf.as_bytes());
+        let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, scan_buf.as_bytes());
         let mut inner = reader.into_inner();
         return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
     }
 
     // 2. Per-tool L7 host/method/path policy check
-    let check_method = if is_connect { "GET" } else { method.as_str() };
-    if let Err(reason) = state.policy.check_network_request(&tool, &host, check_method, &path) {
-        state.record_event("policy_block", &tool, &format!("{host}{path}"), "deny", &reason, target.as_bytes());
+    if is_connect {
+        // Check if TLS inspection is active; without MITM we cannot inspect HTTP methods or bodies,
+        // so hostname-only tunnels are refused unless explicitly opted in AND host/tool allows writes.
+        let has_ca = state.ca_paths.as_ref().is_some_and(|c| c.exists());
+        if !has_ca {
+            if !state.allow_hostname_only_connect {
+                let reason = "HTTPS CONNECT without local CA refused (fail-closed): read-only rules require `faraday tls init` for method and body DLP inspection";
+                let _ = state.record_event("connect_policy_block", &tool, &host, "deny", reason, target.as_bytes());
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", reason).await;
+            }
+            if let Err(reason) = state.policy.check_network_request(&tool, &host, "POST", "/") {
+                let _ = state.record_event("connect_policy_block", &tool, &host, "deny", &reason, target.as_bytes());
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+            }
+        } else {
+            // Ensure host+tool are allowed before minting leaf cert (method enforced on decrypted inner request).
+            if let Err(reason) = state.policy.check_network_request(&tool, &host, "GET", "/") {
+                let _ = state.record_event("policy_block", &tool, &host, "deny", &reason, target.as_bytes());
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+            }
+        }
+    } else if let Err(reason) = state.policy.check_network_request(&tool, &host, &method, &path) {
+        let _ = state.record_event(
+            "policy_block",
+            &tool,
+            &format!("{host}{path}"),
+            "deny",
+            &reason,
+            target.as_bytes(),
+        );
         let mut inner = reader.into_inner();
         return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
     }
 
-    // 3. Budget circuit breaker
-    if let Err(reason) = state.check_budget(0.0) {
-        state.record_event("budget_block", &tool, &host, "deny", &reason, target.as_bytes());
+    // 3. Budget circuit breaker (charges `state.cost_per_request_usd`)
+    if let Err(reason) = state.check_budget(state.cost_per_request_usd) {
+        let _ = state.record_event("budget_block", &tool, &host, "deny", &reason, target.as_bytes());
         let mut inner = reader.into_inner();
         return write_http_error(&mut inner, 429, "Too Many Requests", &reason).await;
     }
@@ -340,7 +421,7 @@ async fn handle_buffered_http(
     let addrs = match ssrf::resolve_and_validate(&host, port, state.dns_override.as_ref()) {
         Ok(a) => a,
         Err(reason) => {
-            state.record_event("ssrf_block", &tool, &host, "deny", &reason, target.as_bytes());
+            let _ = state.record_event("ssrf_block", &tool, &host, "deny", &reason, target.as_bytes());
             let mut inner = reader.into_inner();
             return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
         }
@@ -352,10 +433,11 @@ async fn handle_buffered_http(
         if k.eq_ignore_ascii_case("proxy-connection") || k.eq_ignore_ascii_case("proxy-authorization") {
             continue;
         }
+        let check_method = if is_connect { "GET" } else { method.as_str() };
         match state.vault.inject_if_authorized(&state.policy, &tool, &host, check_method, &path, &v) {
             Ok(new_v) => forwarded_headers.push((k, new_v)),
             Err(reason) => {
-                state.record_event("phantom_token_block", &tool, &host, "deny", &reason, k.as_bytes());
+                let _ = state.record_event("phantom_token_block", &tool, &host, "deny", &reason, k.as_bytes());
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
             }
@@ -365,83 +447,126 @@ async fn handle_buffered_http(
     let mut inner = reader.into_inner();
 
     if is_connect {
-        // Respond 200 Connection Established
-        inner
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        inner.flush().await?;
-
-        // Opt-in local CA TLS inspection if configured (never recurse into already-decrypted stream)
+        // Opt-in local CA TLS inspection: mint leaf cert BEFORE sending 200 Connection Established!
         if allow_tls_mitm {
             if let Some(ref ca) = state.ca_paths {
-                if ca.exists() {
-                    let server_cfg = match tls::mint_host_server_config(ca, &host) {
-                        Ok(cfg) => cfg,
-                        Err(e) => {
-                            state.record_event(
-                                "tls_ca_error",
-                                &tool,
-                                &host,
-                                "deny",
-                                &format!("fail-closed TLS leaf mint error: {e}"),
-                                host.as_bytes(),
-                            );
-                            return Ok(());
+                let server_cfg = match tls::mint_host_server_config(ca, &host) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        let msg = format!("fail-closed TLS leaf mint error: {e}");
+                        let _ = state.record_event("tls_ca_error", &tool, &host, "deny", &msg, host.as_bytes());
+                        return write_http_error(&mut inner, 502, "Bad Gateway", &msg).await;
+                    }
+                };
+                inner
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                inner.flush().await?;
+
+                let acceptor = TlsAcceptor::from(server_cfg);
+                return match acceptor.accept(inner).await {
+                    Ok(tls_stream) => {
+                        if let Err(e) = state.record_event(
+                            "tls_inspect",
+                            &tool,
+                            &host,
+                            "allow",
+                            "CONNECT decrypted for DLP inspection",
+                            host.as_bytes(),
+                        ) {
+                            let mut s = tls_stream;
+                            return write_http_error(
+                                &mut s,
+                                500,
+                                "Internal Server Error",
+                                &format!("audit log failure (fail-closed): {e}"),
+                            )
+                            .await;
                         }
-                    };
-                    let acceptor = TlsAcceptor::from(server_cfg);
-                    return match acceptor.accept(inner).await {
-                        Ok(tls_stream) => {
-                            state.record_event(
-                                "tls_inspect",
-                                &tool,
-                                &host,
-                                "allow",
-                                "CONNECT decrypted for DLP inspection",
-                                host.as_bytes(),
-                            );
-                            let boxed: Box<dyn AsyncRw> = Box::new(tls_stream);
-                            Box::pin(handle_buffered_http(
-                                BufReader::new(boxed),
-                                tool,
-                                state,
-                                false,
-                            ))
-                            .await
-                        }
-                        Err(e) => {
-                            state.record_event(
-                                "tls_handshake_error",
-                                &tool,
-                                &host,
-                                "deny",
-                                &format!("TLS inspection handshake failed: {e}"),
-                                host.as_bytes(),
-                            );
-                            Ok(())
-                        }
-                    };
-                }
+                        let boxed: Box<dyn AsyncRw> = Box::new(tls_stream);
+                        Box::pin(handle_buffered_http(
+                            BufReader::new(boxed),
+                            tool,
+                            state,
+                            false,
+                            Some((host, port)),
+                        ))
+                        .await
+                    }
+                    Err(e) => {
+                        let _ = state.record_event(
+                            "tls_handshake_error",
+                            &tool,
+                            &host,
+                            "deny",
+                            &format!("TLS inspection handshake failed: {e}"),
+                            host.as_bytes(),
+                        );
+                        Ok(())
+                    }
+                };
             }
         }
 
-        // Hostname-only tunnel (already validated host/tool/SSRF above)
-        state.record_event(
+        // Explicitly allowed hostname-only tunnel (already passed write-policy + SSRF checks above)
+        if let Err(e) = state.record_event(
             "connect_hostname_only",
             &tool,
             &host,
             "allow",
-            "hostname-only CONNECT tunnel (run `faraday tls init` for body DLP)",
+            "explicitly opted-in hostname-only CONNECT tunnel",
             host.as_bytes(),
-        );
+        ) {
+            return write_http_error(
+                &mut inner,
+                500,
+                "Internal Server Error",
+                &format!("audit log failure (fail-closed): {e}"),
+            )
+            .await;
+        }
+        inner
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        inner.flush().await?;
         let mut upstream = TcpStream::connect(addrs[0]).await?;
         let _ = tokio::io::copy_bidirectional(&mut inner, &mut upstream).await;
         return Ok(());
     }
 
-    // Standard HTTP forward (using validated resolved SocketAddr to prevent DNS rebinding TOCTOU!)
-    state.record_event("proxy_allow", &tool, &format!("{host}{path}"), "allow", "allowed by policy", &body);
-    let mut upstream = TcpStream::connect(addrs[0]).await?;
+    // Audit BEFORE forwarding upstream (fail-closed if receipt/OCSF write fails!)
+    if let Err(e) = state.record_event(
+        "proxy_allow",
+        &tool,
+        &format!("{host}{path}"),
+        "allow",
+        "allowed by policy",
+        &body,
+    ) {
+        return write_http_error(
+            &mut inner,
+            500,
+            "Internal Server Error",
+            &format!("audit log failure (fail-closed): {e}"),
+        )
+        .await;
+    }
+
+    // Connect upstream using validated resolved SocketAddr (defeats DNS rebinding TOCTOU).
+    // If request arrived inside a decrypted CONNECT tunnel, re-encrypt upstream with tokio-rustls!
+    let tcp_up = TcpStream::connect(addrs[0]).await?;
+    let mut upstream: Box<dyn AsyncRw> = if let Some((ref tls_host, _)) = upstream_tls {
+        let tls_cfg = build_upstream_tls_config(state.extra_upstream_ca_pem.as_deref())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let connector = TlsConnector::from(tls_cfg);
+        let server_name = ServerName::try_from(tls_host.clone())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let tls_up = connector.connect(server_name, tcp_up).await?;
+        Box::new(tls_up)
+    } else {
+        Box::new(tcp_up)
+    };
+
     let mut out_req = format!("{method} {path} HTTP/1.1\r\n");
     let mut saw_host = false;
     for (k, v) in &forwarded_headers {
@@ -461,6 +586,60 @@ async fn handle_buffered_http(
     upstream.flush().await?;
     let _ = tokio::io::copy(&mut upstream, &mut inner).await;
     Ok(())
+}
+
+fn build_upstream_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem_bytes) = extra_ca_pem {
+        let mut cursor = std::io::Cursor::new(pem_bytes);
+        let certs = rustls_pemfile_minimal(&mut cursor)?;
+        for cert in certs {
+            roots.add(cert).map_err(|e| {
+                FaradayError::fail_closed(format!("failed to add extra upstream CA cert: {e}"))
+            })?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| FaradayError::fail_closed(format!("rustls client protocol error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+/// Minimal PEM `CERTIFICATE` block decoder (avoids adding `rustls-pemfile` crate).
+fn rustls_pemfile_minimal(
+    reader: &mut std::io::Cursor<&[u8]>,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    use base64::Engine;
+    let text = String::from_utf8(reader.get_ref().to_vec())
+        .map_err(|e| FaradayError::fail_closed(format!("invalid UTF-8 in CA PEM: {e}")))?;
+    let mut certs = Vec::new();
+    let mut in_block = false;
+    let mut b64_buf = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            in_block = true;
+            b64_buf.clear();
+        } else if t == "-----END CERTIFICATE-----" && in_block {
+            in_block = false;
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(&b64_buf)
+                .map_err(|e| FaradayError::fail_closed(format!("invalid base64 in CA PEM: {e}")))?;
+            certs.push(rustls::pki_types::CertificateDer::from(der));
+        } else if in_block {
+            b64_buf.push_str(t);
+        }
+    }
+    if certs.is_empty() {
+        return Err(FaradayError::fail_closed(
+            "no CERTIFICATE blocks found in extra upstream CA PEM",
+        ));
+    }
+    Ok(certs)
 }
 
 fn parse_target(method: &str, target: &str, host_header: &str) -> (String, u16, String, bool) {
@@ -526,6 +705,7 @@ mod tests {
     use super::*;
     use base64::Engine;
     use ed25519_dalek::SigningKey;
+    use faraday_core::verify_receipt_file;
     use rand::rngs::OsRng;
 
     fn test_state(dir: &std::path::Path) -> Arc<WireState> {
@@ -543,6 +723,10 @@ mod tests {
             ocsf_log: dir.join("ocsf.jsonl"),
             bridge_hmac_key: vec![7u8; 32],
             ca_paths: None,
+            extra_upstream_ca_pem: None,
+            allow_hostname_only_connect: false,
+            cost_per_request_usd: 0.01,
+            allow_unattributed_tcp: true,
             dns_override: Some(dns),
             spent_usd: Arc::new(Mutex::new(0.0)),
             tainted: Arc::new(Mutex::new(false)),
@@ -557,6 +741,13 @@ mod tests {
         let mut buf = String::new();
         let _ = s.read_to_string(&mut buf).await;
         buf
+    }
+
+    fn sign_preamble(key: &[u8], tool: &str, pid: u32) -> String {
+        let msg = format!("v1|{tool}|{pid}");
+        let mut mac = HmacSha256::new_from_slice(key).unwrap();
+        mac.update(msg.as_bytes());
+        format!("FARADAY-PEER v1 {tool} {pid} {}\r\n", hex::encode(mac.finalize().into_bytes()))
     }
 
     #[tokio::test]
@@ -581,15 +772,43 @@ mod tests {
             "DLP MUST block BEFORE DNS resolution!"
         );
 
-        // 2. Cloud metadata SSRF blocked
+        // 2. Cloud metadata SSRF blocked (must allow host first to exercise SSRF check)
+        let mut st_meta = (*state).clone();
+        st_meta.policy.network.rules.push(faraday_core::NetworkRule {
+            host: "169.254.169.254".to_string(),
+            tools: vec![],
+            methods: vec!["GET".to_string()],
+            write_paths_allow: vec![],
+        });
+        let (addr_meta, h_meta) = serve_tcp("127.0.0.1:0".parse().unwrap(), Arc::new(st_meta))
+            .await
+            .unwrap();
         let resp_meta = send_raw(
-            addr,
+            addr_meta,
             "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
         )
         .await;
         assert!(resp_meta.starts_with("HTTP/1.1 403"), "got {resp_meta}");
+        assert!(resp_meta.contains("169.254.169.254"), "got {resp_meta}");
 
-        // 3. DNS rebinding host blocked (even if allowlisted!)
+        // 3. CONNECT without local CA fails closed (blocks encrypted tunnel smuggling)
+        let resp_conn = send_raw(
+            addr,
+            "CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443\r\n\r\n",
+        )
+        .await;
+        assert!(resp_conn.starts_with("HTTP/1.1 403"), "expected 403, got {resp_conn}");
+        assert!(resp_conn.contains("faraday tls init"), "got {resp_conn}");
+
+        // 4. Invalid Content-Length rejected with 400
+        let resp_cl = send_raw(
+            addr,
+            "POST http://api.github.com/x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: nope\r\n\r\n",
+        )
+        .await;
+        assert!(resp_cl.starts_with("HTTP/1.1 400"), "got {resp_cl}");
+
+        // 5. DNS rebinding host blocked (even if allowlisted!)
         let mut st_reb = (*state).clone();
         st_reb.policy.network.rules.push(faraday_core::NetworkRule {
             host: "rebind.test".to_string(),
@@ -609,6 +828,60 @@ mod tests {
         assert!(resp_reb.contains("loopback"), "got {resp_reb}");
 
         handle.abort();
+        h_meta.abort();
         handle2.abort();
+    }
+
+    #[tokio::test]
+    async fn uds_hmac_blocks_spoofed_peer_and_enforces_per_tool_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("wire.sock");
+        let mut st = (*test_state(dir.path())).clone();
+        st.policy.limits.max_session_usd = 0.015;
+        st.cost_per_request_usd = 0.01;
+        let state = Arc::new(st);
+        let handle = serve_uds(sock.clone(), Arc::clone(&state)).await.unwrap();
+
+        // 1. Forged HMAC preamble MUST return 403 and log signed peer_spoof_block receipt
+        let mut s_bad = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        s_bad
+            .write_all(b"FARADAY-PEER v1 gh 99 deadbeef\r\nGET http://api.github.com/ HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out_bad = String::new();
+        let _ = s_bad.read_to_string(&mut out_bad).await;
+        assert!(out_bad.starts_with("HTTP/1.1 403"), "got {out_bad}");
+
+        // 2. Valid HMAC for unauthorized tool (`python3`) blocked by per-tool policy
+        let mut s_py = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let pre_py = sign_preamble(&state.bridge_hmac_key, "python3", 123);
+        s_py.write_all(format!("{pre_py}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out_py = String::new();
+        let _ = s_py.read_to_string(&mut out_py).await;
+        assert!(out_py.starts_with("HTTP/1.1 403"), "got {out_py}");
+        assert!(out_py.contains("python3"), "got {out_py}");
+
+        // 3. Budget cap returns 429 once spent + cost > max_session_usd
+        *state.spent_usd.lock().unwrap() = 0.01;
+        let mut s_bud = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let pre_gh = sign_preamble(&state.bridge_hmac_key, "gh", 456);
+        s_bud.write_all(format!("{pre_gh}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out_bud = String::new();
+        let _ = s_bud.read_to_string(&mut out_bud).await;
+        assert!(out_bud.starts_with("HTTP/1.1 429"), "got {out_bud}");
+
+        let rep = verify_receipt_file(&state.receipt_log, None).unwrap();
+        assert!(rep.total_receipts >= 3);
+        assert_eq!(rep.invalid_receipts, 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_tls_config_loads_extra_ca_pem() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = tls::init_local_ca(dir.path()).unwrap();
+        let pem = std::fs::read(&ca.cert_path).unwrap();
+        let cfg = build_upstream_tls_config(Some(&pem)).unwrap();
+        assert!(Arc::strong_count(&cfg) == 1);
     }
 }

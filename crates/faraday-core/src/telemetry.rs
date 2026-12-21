@@ -99,7 +99,7 @@ impl OcsfEvent {
                 "resource": {
                     "attributes": [
                         { "key": "service.name", "value": { "stringValue": "faraday" } },
-                        { "key": "service.namespace", "value": { "stringValue": "ndai-security" } },
+                        { "key": "service.namespace", "value": { "stringValue": "faraday-guardrails" } },
                         { "key": "service.version", "value": { "stringValue": env!("CARGO_PKG_VERSION") } }
                     ]
                 },

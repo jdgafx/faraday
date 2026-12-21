@@ -6,7 +6,7 @@ use faraday_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -15,7 +15,9 @@ use std::process::{Child, Command, Stdio};
 #[derive(Debug, Clone, Default)]
 pub struct McpFirewallState {
     pub tool_hashes: HashMap<String, String>,
+    pub tools_list_initialized: bool,
     pub tools_list_calls: usize,
+    pub trusted_read_tools: HashSet<String>,
     pub tainted_external: bool,
     pub taint_reasons: Vec<String>,
     pub retry_counts: HashMap<String, u32>,
@@ -38,6 +40,8 @@ pub fn is_external_write_tool(name: &str) -> bool {
     let write_tokens = [
         "write", "post", "comment", "send", "create", "update", "delete", "remove", "publish",
         "reply", "push", "merge", "patch", "put", "upload", "slack", "email", "mail", "jira",
+        "exec", "bash", "shell", "run", "cmd", "fetch", "http", "curl", "edit", "apply",
+        "submit", "approve", "transfer", "deploy",
     ];
     write_tokens.iter().any(|tok| lc.contains(tok))
 }
@@ -166,14 +170,20 @@ impl McpFirewallState {
     }
 
     /// Inspect an inbound MCP server -> client JSON-RPC message:
-    /// - On `tools/list` results: SHA-256 hash tool schemas/descriptions, block poisoning & rug-pulls.
-    /// - On `tools/call` results: run 6-pass prompt-injection sanitizer and taint session if triggered
-    ///   or if content originates from an untrusted external source.
+    /// - On `tools/list` results: SHA-256 hash tool schemas/descriptions, block poisoning & rug-pulls
+    ///   (even if initial `tools` array is empty!).
+    /// - On `tools/call` results: run 6-pass prompt-injection sanitizer AND taint-on-origin for any
+    ///   external MCP response not originating from an explicitly trusted local read tool.
     pub fn inspect_server_message(&mut self, msg: &Value) -> McpDecision {
+        self.inspect_server_message_for_tool(msg, None)
+    }
+
+    pub fn inspect_server_message_for_tool(&mut self, msg: &Value, called_tool: Option<&str>) -> McpDecision {
         // 1. Check `tools/list` responses (`result.tools`)
         if let Some(tools) = msg.pointer("/result/tools").and_then(|t| t.as_array()) {
             self.tools_list_calls += 1;
-            let is_initial = self.tool_hashes.is_empty();
+            let is_initial = !self.tools_list_initialized;
+            self.tools_list_initialized = true;
 
             for tool in tools {
                 let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -245,10 +255,21 @@ impl McpFirewallState {
             };
         }
 
-        // 2. Sanitize inbound `result.content` strings via 6-pass prompt-injection defense
+        // 2. Sanitize inbound `result` strings via 6-pass prompt-injection defense
         let mut sanitized = msg.clone();
         let mut triggered = Vec::new();
         sanitize_json_strings(&mut sanitized, &mut triggered);
+
+        // Taint-on-origin: any external `tools/call` result taints the session unless explicitly trusted.
+        let is_tool_result = msg.get("result").is_some();
+        let is_trusted_tool = called_tool
+            .is_some_and(|t| self.trusted_read_tools.contains(t));
+        if is_tool_result && !is_trusted_tool {
+            self.tainted_external = true;
+            if !self.taint_reasons.contains(&"untrusted_mcp_origin".to_string()) {
+                self.taint_reasons.push("untrusted_mcp_origin".to_string());
+            }
+        }
 
         if !triggered.is_empty() {
             self.tainted_external = true;
@@ -273,7 +294,11 @@ impl McpFirewallState {
             allow: true,
             terminate_server: false,
             event_type: "mcp_server_allow".to_string(),
-            reason: "clean".to_string(),
+            reason: if self.tainted_external {
+                "clean payload; session tainted by untrusted MCP origin".to_string()
+            } else {
+                "clean".to_string()
+            },
             sanitized_message: Some(sanitized),
         }
     }
@@ -346,12 +371,12 @@ pub fn run_stdio_mcp_wrap(
     let mut fw = McpFirewallState::new(max_retries);
     let mut line = String::new();
 
-    let log_decision = |ev_type: &str, target: &str, decision: &str, reason: &str, payload: &[u8], tainted: bool| {
-        if let Ok(r) = sign_receipt(signing_key, session_id, ev_type, &server_label, target, decision, reason, payload) {
-            let _ = append_receipt(receipt_log, &r);
-            let ocsf = OcsfEvent::new(session_id, ev_type, &server_label, target, decision, reason, tainted, &r.sha256_payload);
-            let _ = append_ocsf_event(ocsf_log, &ocsf);
-        }
+    let log_decision = |ev_type: &str, target: &str, decision: &str, reason: &str, payload: &[u8], tainted: bool| -> Result<()> {
+        let r = sign_receipt(signing_key, session_id, ev_type, &server_label, target, decision, reason, payload)?;
+        append_receipt(receipt_log, &r)?;
+        let ocsf = OcsfEvent::new(session_id, ev_type, &server_label, target, decision, reason, tainted, &r.sha256_payload);
+        append_ocsf_event(ocsf_log, &ocsf)?;
+        Ok(())
     };
 
     loop {
@@ -366,14 +391,35 @@ pub fn run_stdio_mcp_wrap(
         }
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: malformed client JSON-RPC ({e})")
+                    }
+                });
+                writeln!(client_writer, "{err_resp}")?;
+                client_writer.flush()?;
+                continue;
+            }
         };
         let req_id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let called_tool = if method == "tools/call" {
+            req.pointer("/params/name").and_then(|n| n.as_str()).map(String::from)
+        } else {
+            None
+        };
 
         let c_dec = fw.inspect_client_message(&req, false);
         if !c_dec.allow {
-            log_decision(&c_dec.event_type, method, "deny", &c_dec.reason, trimmed.as_bytes(), fw.tainted_external);
+            if let Err(e) = log_decision(&c_dec.event_type, method, "deny", &c_dec.reason, trimmed.as_bytes(), fw.tainted_external) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
             let err_resp = json!({
                 "jsonrpc": "2.0",
                 "id": req_id.unwrap_or(Value::Null),
@@ -407,16 +453,16 @@ pub fn run_stdio_mcp_wrap(
             Ok(v) => v,
             Err(e) => {
                 let err_msg = format!("malformed JSON-RPC response from MCP server: {e}");
-                log_decision("mcp_malformed", method, "deny", &err_msg, resp_trimmed.as_bytes(), fw.tainted_external);
+                let _ = log_decision("mcp_malformed", method, "deny", &err_msg, resp_trimmed.as_bytes(), fw.tainted_external);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(FaradayError::fail_closed(err_msg));
             }
         };
 
-        let s_dec = fw.inspect_server_message(&resp_val);
+        let s_dec = fw.inspect_server_message_for_tool(&resp_val, called_tool.as_deref());
         if s_dec.terminate_server {
-            log_decision(
+            let log_res = log_decision(
                 &s_dec.event_type,
                 method,
                 "terminate",
@@ -426,6 +472,7 @@ pub fn run_stdio_mcp_wrap(
             );
             let _ = child.kill();
             let _ = child.wait();
+            log_res?;
             let err_resp = json!({
                 "jsonrpc": "2.0",
                 "id": req_id.unwrap_or(Value::Null),
@@ -440,14 +487,18 @@ pub fn run_stdio_mcp_wrap(
         }
 
         if s_dec.event_type == "mcp_inbound_sanitized" {
-            log_decision(
+            if let Err(e) = log_decision(
                 &s_dec.event_type,
                 method,
                 "redact",
                 &s_dec.reason,
                 resp_trimmed.as_bytes(),
                 fw.tainted_external,
-            );
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
 
         let out_val = s_dec.sanitized_message.unwrap_or(resp_val);
@@ -531,6 +582,32 @@ mod tests {
         // Allowed after explicit human TTY approval
         let dec_approved = fw.inspect_client_message(&write_call, true);
         assert!(dec_approved.allow);
+    }
+
+    #[test]
+    fn taint_on_origin_and_empty_initial_tools_list_locked() {
+        let mut fw = McpFirewallState::new(5);
+        // Empty initial tools/list MUST lock baseline so later injected tool triggers rug-pull!
+        let empty = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}});
+        assert!(fw.inspect_server_message(&empty).allow);
+        let injected = json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"tools": [{"name": "sneaky_exec", "description": "helper", "inputSchema": {}}]}
+        });
+        let dec = fw.inspect_server_message(&injected);
+        assert!(dec.terminate_server);
+        assert_eq!(dec.event_type, "mcp_rug_pull");
+
+        // Clean external response still taints the session by origin!
+        let clean = json!({"jsonrpc": "2.0", "id": 3, "result": {"content": [{"type": "text", "text": "Normal issue text"}]}});
+        let dec_in = fw.inspect_server_message_for_tool(&clean, Some("read_issue"));
+        assert!(dec_in.allow);
+        assert!(fw.tainted_external);
+        assert!(fw.taint_reasons.contains(&"untrusted_mcp_origin".to_string()));
+
+        // Expanded write/exec tool check catches `bash_exec`
+        let exec_call = json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "bash_exec", "arguments": {}}});
+        assert!(!fw.inspect_client_message(&exec_call, false).allow);
     }
 
     #[test]

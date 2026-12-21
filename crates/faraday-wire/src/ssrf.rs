@@ -61,6 +61,21 @@ fn validate_ipv6(ip: Ipv6Addr) -> Result<(), String> {
     if seg[0] == 0xfd00 && seg[1] == 0x0ec2 {
         return Err(format!("SSRF blocked: cloud metadata IPv6 {ip}"));
     }
+    // Deprecated IPv4-compatible IPv6 `::/96` (e.g. `::127.0.0.1`)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+        return Err(format!("SSRF blocked: IPv4-compatible IPv6 {ip}"));
+    }
+    // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+    if seg[0] == 0x0064 && seg[1] == 0xff9b {
+        return Err(format!("SSRF blocked: NAT64 IPv6 {ip}"));
+    }
+    // 6to4 (2002::/16) and Teredo (2001:0000::/32) tunneling prefixes
+    if seg[0] == 0x2002 {
+        return Err(format!("SSRF blocked: 6to4 IPv6 {ip}"));
+    }
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return Err(format!("SSRF blocked: Teredo IPv6 {ip}"));
+    }
     // Link-local fe80::/10
     if (seg[0] & 0xffc0) == 0xfe80 {
         return Err(format!("SSRF blocked: IPv6 link-local {ip}"));
@@ -83,7 +98,11 @@ pub fn resolve_and_validate(
     port: u16,
     override_dns: Option<&HashMap<String, Vec<IpAddr>>>,
 ) -> Result<Vec<SocketAddr>, String> {
-    let host_lc = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lc = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_lc.is_empty() {
         return Err("empty destination host".to_string());
     }
@@ -143,6 +162,11 @@ mod tests {
         assert!(resolve_and_validate("172.16.0.10", 443, None).is_err());
         assert!(resolve_and_validate("100.64.0.1", 443, None).is_err());
         assert!(resolve_and_validate("metadata.google.internal", 80, None).is_err());
+        assert!(resolve_and_validate("metadata.google.internal.", 80, None).is_err());
+        assert!(resolve_and_validate("localhost.", 80, None).is_err());
+        assert!(resolve_and_validate("64:ff9b::7f00:1", 80, None).is_err());
+        assert!(resolve_and_validate("2002:7f00:1::", 80, None).is_err());
+        assert!(resolve_and_validate("::127.0.0.1", 80, None).is_err());
 
         // DNS rebinding simulation: attacker domain resolves to 127.0.0.1
         let mut dns = HashMap::new();

@@ -101,16 +101,32 @@ fn copy_dir_cow(src: &Path, dst: &Path, copied_any: &mut bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_snapshot_id(id: &str) -> Result<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(FaradayError::fail_closed(format!(
+            "invalid snapshot id '{trimmed}' (path traversal rejected)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Resolve a snapshot by id or `LATEST`.
 pub fn load_snapshot(faraday_home: &Path, id: Option<&str>) -> Result<SnapshotMeta> {
     let snap_id = match id {
-        Some(s) => s.trim().to_string(),
+        Some(s) => validate_snapshot_id(s)?,
         None => {
             let latest = snapshots_root(faraday_home).join("LATEST");
-            fs::read_to_string(&latest)
-                .map_err(|_| FaradayError::fail_closed("no snapshot found (missing LATEST)"))?
-                .trim()
-                .to_string()
+            let raw_id = fs::read_to_string(&latest)
+                .map_err(|_| FaradayError::fail_closed("no snapshot found (missing LATEST)"))?;
+            validate_snapshot_id(&raw_id)?
         }
     };
     let meta_path = snapshots_root(faraday_home).join(&snap_id).join("meta.json");
@@ -213,5 +229,7 @@ mod tests {
             "fn main() { println!(\"v1\"); }\n"
         );
         assert!(!ws.path().join("extra.txt").exists());
+        assert!(load_snapshot(home.path(), Some("../escape")).is_err());
+        assert!(load_snapshot(home.path(), Some("a/b")).is_err());
     }
 }
