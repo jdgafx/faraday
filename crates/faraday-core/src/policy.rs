@@ -351,7 +351,7 @@ impl Policy {
                     let path_ok = rule
                         .write_paths_allow
                         .iter()
-                        .any(|prefix| norm_path.starts_with(prefix));
+                        .any(|prefix| path_matches_prefix(&norm_path, prefix));
                     if !path_ok {
                         return Err(format!(
                             "write path '{norm_path}' on host '{host}' not in write_paths_allow"
@@ -365,7 +365,7 @@ impl Policy {
                 && rule
                     .write_paths_allow
                     .iter()
-                    .any(|prefix| norm_path.starts_with(prefix))
+                    .any(|prefix| path_matches_prefix(&norm_path, prefix))
             {
                 return Ok(());
             }
@@ -379,16 +379,42 @@ impl Policy {
     }
 }
 
-/// Normalize an HTTP request path before policy prefix matching to defeat `..`,
-/// `//`, and percent-encoding traversal bypasses (e.g. `/repos/a/pulls/%2e%2e/settings`).
+/// Require exact equality OR `/` segment boundary so `/pulls-admin` does NOT match `/pulls`.
+pub fn path_matches_prefix(norm_path: &str, prefix: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    if p.is_empty() || p == "/" {
+        return norm_path.starts_with('/');
+    }
+    norm_path == p
+        || norm_path
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Normalize an HTTP request path before policy prefix matching and upstream forwarding
+/// to defeat `..`, `//`, and double/single percent-encoding traversal bypasses.
 pub fn normalize_http_path(raw: &str) -> std::result::Result<String, String> {
     if raw.contains('\0') {
         return Err("request path contains NUL byte".to_string());
     }
     let path_only = raw.split(['?', '#']).next().unwrap_or("/");
-    let decoded = percent_decode_strict(path_only)?;
-    if decoded.contains('\0') {
-        return Err("percent-decoded request path contains NUL byte".to_string());
+    let mut decoded = path_only.to_string();
+    // Iteratively decode up to 3 passes and fail closed if `%25` double-encoding persists.
+    for _ in 0..3 {
+        if !decoded.contains('%') {
+            break;
+        }
+        let next = percent_decode_strict(&decoded)?;
+        if next.contains('\0') {
+            return Err("percent-decoded request path contains NUL byte".to_string());
+        }
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if decoded.contains('%') {
+        return Err("nested/double percent-encoding rejected in request path".to_string());
     }
     let mut segments: Vec<&str> = Vec::new();
     for seg in decoded.split('/') {
@@ -507,6 +533,12 @@ network:
             .is_err());
         assert!(p
             .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls%2f..%2fsettings")
+            .is_err());
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls-admin")
+            .is_err());
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls/%252e%252e/settings")
             .is_err());
         assert!(p.effective_read_only_subpaths(false).contains(&"tests".to_string()));
         assert!(!p.effective_read_only_subpaths(true).contains(&"tests".to_string()));

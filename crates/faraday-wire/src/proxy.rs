@@ -230,7 +230,26 @@ fn identify_tcp_peer_tool(client_port: u16) -> Option<String> {
                     if let Ok(link) = std::fs::read_link(fd.path()) {
                         if link.to_string_lossy() == target {
                             if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
-                                return exe
+                                let canon = exe.canonicalize().unwrap_or(exe);
+                                let exe_str = canon.to_string_lossy();
+                                let trusted_prefixes = [
+                                    "/usr/bin/",
+                                    "/bin/",
+                                    "/usr/local/bin/",
+                                    "/usr/sbin/",
+                                    "/sbin/",
+                                    "/opt/",
+                                    "/nix/store/",
+                                ];
+                                let extra_dir = std::env::var("FARADAY_TRUSTED_BIN_DIR").ok();
+                                let is_trusted = trusted_prefixes.iter().any(|p| exe_str.starts_with(p))
+                                    || extra_dir
+                                        .as_deref()
+                                        .is_some_and(|d| !d.is_empty() && exe_str.starts_with(d));
+                                if !is_trusted {
+                                    return Some(format!("untrusted:{exe_str}"));
+                                }
+                                return canon
                                     .file_name()
                                     .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
                             }
@@ -267,12 +286,12 @@ async fn handle_uds_client(stream: tokio::net::UnixStream, state: Arc<WireState>
             return Ok(());
         }
     };
-    handle_buffered_http(reader, tool, state, true, None).await
+    handle_buffered_http(reader, tool, state, true, None, None, false).await
 }
 
 async fn handle_http_stream(stream: TcpStream, tool: String, state: Arc<WireState>) -> std::io::Result<()> {
     let reader = BufReader::new(Box::new(stream) as Box<dyn AsyncRw>);
-    handle_buffered_http(reader, tool, state, true, None).await
+    handle_buffered_http(reader, tool, state, true, None, None, false).await
 }
 
 async fn handle_buffered_http(
@@ -281,6 +300,8 @@ async fn handle_buffered_http(
     state: Arc<WireState>,
     allow_tls_mitm: bool,
     upstream_tls: Option<(String, u16)>,
+    pre_validated_addr: Option<SocketAddr>,
+    skip_budget_charge: bool,
 ) -> std::io::Result<()> {
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).await? == 0 {
@@ -310,6 +331,16 @@ async fn handle_buffered_http(
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    501,
+                    "Not Implemented",
+                    "Transfer-Encoding rejected (fail-closed: prevents chunked body DLP bypass)",
+                )
+                .await;
+            }
             if key.eq_ignore_ascii_case("content-length") {
                 match val.parse::<usize>() {
                     Ok(cl) if cl <= 2 * 1024 * 1024 => content_length = cl,
@@ -405,25 +436,31 @@ async fn handle_buffered_http(
         return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
     }
 
-    // 3. Budget circuit breaker (charges `state.cost_per_request_usd`)
-    if let Err(reason) = state.check_budget(state.cost_per_request_usd) {
-        let _ = state.record_event("budget_block", &tool, &host, "deny", &reason, target.as_bytes());
-        let mut inner = reader.into_inner();
-        return write_http_error(&mut inner, 429, "Too Many Requests", &reason).await;
+    // 3. Budget circuit breaker (charges `state.cost_per_request_usd`; skipped on decrypted inner CONNECT)
+    if !skip_budget_charge {
+        if let Err(reason) = state.check_budget(state.cost_per_request_usd) {
+            let _ = state.record_event("budget_block", &tool, &host, "deny", &reason, target.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 429, "Too Many Requests", &reason).await;
+        }
     }
 
-    // 4. DNS-rebinding-safe SSRF validation (single lookup, rejects loopback/RFC1918/metadata)
-    state
-        .dns_lookups
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(host.clone());
-    let addrs = match ssrf::resolve_and_validate(&host, port, state.dns_override.as_ref()) {
-        Ok(a) => a,
-        Err(reason) => {
-            let _ = state.record_event("ssrf_block", &tool, &host, "deny", &reason, target.as_bytes());
-            let mut inner = reader.into_inner();
-            return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+    // 4. DNS-rebinding-safe SSRF validation (reuses pre_validated_addr on decrypted inner CONNECT)
+    let addrs = if let Some(addr) = pre_validated_addr {
+        vec![addr]
+    } else {
+        state
+            .dns_lookups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(host.clone());
+        match ssrf::resolve_and_validate(&host, port, state.dns_override.as_ref()) {
+            Ok(a) => a,
+            Err(reason) => {
+                let _ = state.record_event("ssrf_block", &tool, &host, "deny", &reason, target.as_bytes());
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+            }
         }
     };
 
@@ -490,6 +527,8 @@ async fn handle_buffered_http(
                             state,
                             false,
                             Some((host, port)),
+                            Some(addrs[0]),
+                            true,
                         ))
                         .await
                     }
@@ -567,7 +606,19 @@ async fn handle_buffered_http(
         Box::new(tcp_up)
     };
 
-    let mut out_req = format!("{method} {path} HTTP/1.1\r\n");
+    // Normalize request path before forwarding upstream (preserving original query string).
+    let norm_path = match faraday_core::policy::normalize_http_path(&path) {
+        Ok(p) => p,
+        Err(reason) => {
+            return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
+        }
+    };
+    let forward_target = match path.split_once('?') {
+        Some((_, q)) => format!("{norm_path}?{q}"),
+        None => norm_path,
+    };
+
+    let mut out_req = format!("{method} {forward_target} HTTP/1.1\r\n");
     let mut saw_host = false;
     for (k, v) in &forwarded_headers {
         if k.eq_ignore_ascii_case("host") {
@@ -800,6 +851,14 @@ mod tests {
         assert!(resp_conn.starts_with("HTTP/1.1 403"), "expected 403, got {resp_conn}");
         assert!(resp_conn.contains("faraday tls init"), "got {resp_conn}");
 
+        // 3. Transfer-Encoding: chunked rejected with 501 (prevents chunked DLP bypass)
+        let resp_te = send_raw(
+            addr,
+            "POST http://api.github.com/x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(resp_te.starts_with("HTTP/1.1 501"), "got {resp_te}");
+
         // 4. Invalid Content-Length rejected with 400
         let resp_cl = send_raw(
             addr,
@@ -861,8 +920,17 @@ mod tests {
         assert!(out_py.starts_with("HTTP/1.1 403"), "got {out_py}");
         assert!(out_py.contains("python3"), "got {out_py}");
 
-        // 3. Budget cap returns 429 once spent + cost > max_session_usd
-        *state.spent_usd.lock().unwrap() = 0.01;
+        // 3. Budget cap returns 429 organically once 2 requests exceed max_session_usd ($0.015)
+        let mut s_bud1 = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let pre_gh1 = sign_preamble(&state.bridge_hmac_key, "gh", 455);
+        s_bud1
+            .write_all(format!("{pre_gh1}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out_bud1 = String::new();
+        let _ = s_bud1.read_to_string(&mut out_bud1).await;
+        assert!(out_bud1.starts_with("HTTP/1.1 403"), "first request debits budget then hits DNS override SSRF mock: {out_bud1}");
+
         let mut s_bud = tokio::net::UnixStream::connect(&sock).await.unwrap();
         let pre_gh = sign_preamble(&state.bridge_hmac_key, "gh", 456);
         s_bud.write_all(format!("{pre_gh}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n").as_bytes()).await.unwrap();
@@ -874,6 +942,134 @@ mod tests {
         assert!(rep.total_receipts >= 3);
         assert_eq!(rep.invalid_receipts, 0);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_tls_connect_mitm_blocks_secret_and_forwards_clean_https() {
+        use rustls::pki_types::ServerName;
+        use tokio::net::TcpListener as TokioTcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = tls::init_local_ca(dir.path()).unwrap();
+        let ca_pem = std::fs::read(&ca.cert_path).unwrap();
+
+        // 1. Start a REAL local TLS HTTPS upstream server on 127.0.0.1:0
+        let up_tls_cfg = tls::mint_host_server_config(&ca, "api.github.com").unwrap();
+        let up_acceptor = TlsAcceptor::from(up_tls_cfg);
+        let up_listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = up_listener.accept().await else {
+                    break;
+                };
+                let acc = up_acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls_s) = acc.accept(sock).await {
+                        let mut buf = vec![0u8; 4096];
+                        let n = tls_s.read(&mut buf).await.unwrap_or(0);
+                        if n > 0 {
+                            let body = r#"{"ok":true,"upstream":"tls"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = tls_s.write_all(resp.as_bytes()).await;
+                            let _ = tls_s.flush().await;
+                            let _ = tls_s.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Start faraday-wire with local CA + extra_upstream_ca_pem + pre-validated mock
+        // Note: SSRF blocks 127.0.0.1 in production, so here we verify the REAL TLS client
+        // handshake + decrypted DLP block by connecting directly via UDS `handle_buffered_http`
+        // with `upstream_tls = Some(("api.github.com", up_addr.port()))` and `pre_validated_addr = Some(up_addr)`.
+        let mut st = (*test_state(dir.path())).clone();
+        st.ca_paths = Some(ca.clone());
+        st.extra_upstream_ca_pem = Some(ca_pem.clone());
+        let state = Arc::new(st);
+
+        // 2a. Clean HTTPS request inside decrypted CONNECT tunnel reaches real TLS upstream!
+        let (c1, s1) = tokio::io::duplex(16 * 1024);
+        let st1 = Arc::clone(&state);
+        let srv1 = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s1) as Box<dyn AsyncRw>),
+                "gh".to_string(),
+                st1,
+                false,
+                Some(("api.github.com".to_string(), up_addr.port())),
+                Some(up_addr),
+                false,
+            )
+            .await
+        });
+        let mut c1 = c1;
+        c1.write_all(b"GET /repos/org/repo HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+            .await
+            .unwrap();
+        c1.flush().await.unwrap();
+        let mut resp1 = String::new();
+        let _ = c1.read_to_string(&mut resp1).await;
+        let _ = srv1.await;
+        assert!(resp1.starts_with("HTTP/1.1 200 OK"), "expected 200 from TLS upstream, got {resp1}");
+        assert!(resp1.contains("\"upstream\":\"tls\""), "got {resp1}");
+
+        // 2b. Secret in decrypted HTTPS body is blocked pre-DNS (403)!
+        let (c2, s2) = tokio::io::duplex(16 * 1024);
+        let st2 = Arc::clone(&state);
+        let srv2 = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s2) as Box<dyn AsyncRw>),
+                "gh".to_string(),
+                st2,
+                false,
+                Some(("api.github.com".to_string(), up_addr.port())),
+                Some(up_addr),
+                false,
+            )
+            .await
+        });
+        let mut c2 = c2;
+        let secret_body = "leak=AKIAIOSFODNN7EXAMPLE";
+        c2.write_all(
+            format!(
+                "POST /repos/org/repo HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: {}\r\n\r\n{secret_body}",
+                secret_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        c2.flush().await.unwrap();
+        let mut resp2 = String::new();
+        let _ = c2.read_to_string(&mut resp2).await;
+        let _ = srv2.await;
+        assert!(resp2.starts_with("HTTP/1.1 403"), "expected 403 DLP block, got {resp2}");
+        assert!(resp2.contains("pre-DNS DLP"), "got {resp2}");
+
+        // 2c. Full client-side TLS handshake against leaf cert minted by faraday CA
+        let client_tls_cfg = build_upstream_tls_config(Some(&ca_pem)).unwrap();
+        let connector = TlsConnector::from(client_tls_cfg);
+        let tcp_raw = TcpStream::connect(up_addr).await.unwrap();
+        let mut tls_c = connector
+            .connect(ServerName::try_from("api.github.com".to_string()).unwrap(), tcp_raw)
+            .await
+            .unwrap();
+        tls_c
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+            .await
+            .unwrap();
+        tls_c.flush().await.unwrap();
+        let mut raw_buf = vec![0u8; 4096];
+        let n = tls_c.read(&mut raw_buf).await.unwrap();
+        let raw_resp = String::from_utf8_lossy(&raw_buf[..n]);
+        assert!(raw_resp.starts_with("HTTP/1.1 200 OK"), "got '{raw_resp}'");
+
+        up_task.abort();
     }
 
     #[tokio::test]

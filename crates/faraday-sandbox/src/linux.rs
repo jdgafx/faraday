@@ -534,6 +534,15 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
     if command.is_empty() {
         return Err(FaradayError::fail_closed("_exec-inner: missing target command"));
     }
+    // Prevent memory dumps (/proc/<pid>/mem, core dumps) while HMAC key is held in memory.
+    let dump_rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if dump_rc != 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+
     let raw = fs::read(spec_path)
         .map_err(|e| FaradayError::fail_closed(format!("failed to read inner spec: {e}")))?;
     let spec: InnerSpec = serde_json::from_slice(&raw)
@@ -776,7 +785,26 @@ fn identify_local_peer(peer: &SocketAddr) -> Option<(String, u32)> {
             if let Ok(link) = fs::read_link(fd.path()) {
                 if link.to_string_lossy() == needle {
                     let exe = fs::read_link(entry.path().join("exe")).ok()?;
-                    let raw_name = exe.file_name()?.to_string_lossy().to_string();
+                    let exe_canon = exe.canonicalize().unwrap_or(exe);
+                    let exe_str = exe_canon.to_string_lossy();
+                    let trusted_prefixes = [
+                        "/usr/bin/",
+                        "/bin/",
+                        "/usr/local/bin/",
+                        "/usr/sbin/",
+                        "/sbin/",
+                        "/opt/",
+                        "/nix/store/",
+                    ];
+                    let extra_dir = std::env::var("FARADAY_TRUSTED_BIN_DIR").ok();
+                    let is_trusted = trusted_prefixes.iter().any(|p| exe_str.starts_with(p))
+                        || extra_dir
+                            .as_deref()
+                            .is_some_and(|d| !d.is_empty() && exe_str.starts_with(d));
+                    if !is_trusted {
+                        return Some((format!("untrusted:{exe_str}"), pid));
+                    }
+                    let raw_name = exe_canon.file_name()?.to_string_lossy().to_string();
                     let clean = raw_name.trim_end_matches(" (deleted)").to_string();
                     return Some((clean, pid));
                 }
@@ -995,6 +1023,7 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
@@ -1069,6 +1098,23 @@ fn apply_seccomp_bpf() -> Result<()> {
         jf: 0,
         k: 0,
     });
+
+    // Block x32 ABI syscalls on x86_64 (`nr >= __X32_SYSCALL_BIT` i.e. `0x4000_0000`)
+    #[cfg(target_arch = "x86_64")]
+    {
+        filter.push(SockFilter {
+            code: BPF_JMP | BPF_JGE | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: 0x4000_0000,
+        });
+        filter.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: eperm_ret,
+        });
+    }
 
     for nr in blocked {
         filter.push(SockFilter {

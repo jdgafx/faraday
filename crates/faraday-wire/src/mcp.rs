@@ -260,11 +260,11 @@ impl McpFirewallState {
         let mut triggered = Vec::new();
         sanitize_json_strings(&mut sanitized, &mut triggered);
 
-        // Taint-on-origin: any external `tools/call` result taints the session unless explicitly trusted.
-        let is_tool_result = msg.get("result").is_some();
+        // Taint-on-origin: ONLY `tools/call` responses taint the session (not initialize/tools/list/prompts/list).
+        let is_tool_call_result = called_tool.is_some() && msg.get("result").is_some();
         let is_trusted_tool = called_tool
             .is_some_and(|t| self.trusted_read_tools.contains(t));
-        if is_tool_result && !is_trusted_tool {
+        if is_tool_call_result && !is_trusted_tool {
             self.tainted_external = true;
             if !self.taint_reasons.contains(&"untrusted_mcp_origin".to_string()) {
                 self.taint_reasons.push("untrusted_mcp_origin".to_string());
@@ -369,6 +369,11 @@ pub fn run_stdio_mcp_wrap(
     let mut client_writer = stdout.lock();
 
     let mut fw = McpFirewallState::new(max_retries);
+    if let Ok(trusted_csv) = std::env::var("FARADAY_MCP_TRUSTED_READ_TOOLS") {
+        for item in trusted_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            fw.trusted_read_tools.insert(item.to_string());
+        }
+    }
     let mut line = String::new();
 
     let log_decision = |ev_type: &str, target: &str, decision: &str, reason: &str, payload: &[u8], tainted: bool| -> Result<()> {

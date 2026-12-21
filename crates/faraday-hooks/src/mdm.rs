@@ -123,12 +123,12 @@ pub fn export_mdm_bundle(out_dir: &Path, policy: &Policy, faraday_bin: &Path) ->
     // 2. OpenAI Codex CLI (/etc/codex/requirements.toml — NEVER managed_config.toml!)
     let deny_read_toml = deny_read_json
         .iter()
-        .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+        .map(|s| toml::Value::String(s.clone()).to_string())
         .collect::<Vec<_>>()
         .join(", ");
     let domains_toml = allowed_domains
         .iter()
-        .map(|s| format!("\"{}\"", s.replace('"', "\\\"")))
+        .map(|s| toml::Value::String(s.clone()).to_string())
         .collect::<Vec<_>>()
         .join(", ");
     let codex_req = format!(
@@ -418,8 +418,9 @@ decision = "forbidden"
     })
 }
 
-/// Validate a generated MDM directory (used by unit tests & `faraday selftest` check #7).
+/// Validate a generated MDM directory thoroughly across all 9 harnesses.
 pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
+    // 1. Claude Code
     let claude: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("claude-code/managed-settings.json"))?,
     )
@@ -427,33 +428,67 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
     if claude["disableAutoMode"] != "disable"
         || claude["disableBypassPermissionsMode"] != "disable"
         || claude["sandbox"]["failIfUnavailable"] != true
+        || claude["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] != "block"
+        || claude["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] != "1"
+        || claude["env"]["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] != "1"
+        || claude["env"]["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] != "1"
     {
         return Err(FaradayError::fail_closed("Claude Code MDM missing fail-closed locks"));
     }
+    let cowork = fs::read_to_string(out_dir.join("claude-code/COWORK_WARNING.md"))?;
+    if !cowork.contains("Cowork") {
+        return Err(FaradayError::fail_closed("Claude COWORK_WARNING.md missing"));
+    }
 
+    // 2. Codex CLI
     let codex_raw = fs::read_to_string(out_dir.join("codex/requirements.toml"))?;
     let codex: toml::Value = toml::from_str(&codex_raw)
         .map_err(|e| FaradayError::fail_closed(format!("invalid codex TOML: {e}")))?;
-    if codex.get("allow_managed_hooks_only").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(FaradayError::fail_closed("Codex requirements.toml missing allow_managed_hooks_only"));
+    if codex.get("allow_managed_hooks_only").and_then(|v| v.as_bool()) != Some(true)
+        || codex.get("features").and_then(|f| f.get("computer_use")).and_then(|v| v.as_bool()) != Some(false)
+        || codex.get("experimental_network").and_then(|n| n.get("managed_allowed_domains_only")).and_then(|v| v.as_bool()) != Some(true)
+    {
+        return Err(FaradayError::fail_closed("Codex requirements.toml missing required locks"));
     }
 
+    // 3. Google Antigravity
     let agy: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("antigravity/admin-console-policy.json"))?,
     )
     .map_err(|e| FaradayError::fail_closed(format!("invalid agy JSON: {e}")))?;
-    if agy["enableTerminalSandbox"] != true {
-        return Err(FaradayError::fail_closed("Antigravity admin policy must enable terminal sandbox"));
+    let agy_hooks: Value = serde_json::from_str(&fs::read_to_string(out_dir.join("antigravity/hooks.json"))?)
+        .map_err(|e| FaradayError::fail_closed(format!("invalid agy hooks JSON: {e}")))?;
+    let agy_ctr: Value = serde_json::from_str(&fs::read_to_string(out_dir.join("antigravity/container-override.json"))?)
+        .map_err(|e| FaradayError::fail_closed(format!("invalid agy container override JSON: {e}")))?;
+    if agy["enableTerminalSandbox"] != true
+        || agy_hooks["version"] != "1.1.0"
+        || agy_ctr["enableTerminalSandbox"] != false
+    {
+        return Err(FaradayError::fail_closed("Antigravity MDM bundle incomplete"));
     }
 
+    // 4. Cursor
     let cursor: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("cursor/linux-hooks.json"))?,
     )
     .map_err(|e| FaradayError::fail_closed(format!("invalid cursor JSON: {e}")))?;
-    if cursor["hooks"]["beforeShellExecution"][0]["failClosed"] != true {
-        return Err(FaradayError::fail_closed("Cursor hooks missing failClosed: true"));
+    for hook_name in ["beforeShellExecution", "beforeMCPExecution", "afterFileEdit"] {
+        if cursor["hooks"][hook_name][0]["failClosed"] != true {
+            return Err(FaradayError::fail_closed(format!("Cursor hook '{hook_name}' missing failClosed: true")));
+        }
     }
 
+    // 5. GitHub Copilot CLI
+    let copilot: Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("copilot-cli/policy.d/faraday.json"))?,
+    )
+    .map_err(|e| FaradayError::fail_closed(format!("invalid copilot policy JSON: {e}")))?;
+    let timeout = copilot["hooks"]["PreToolUse"][0]["timeoutMs"].as_u64().unwrap_or(9999);
+    if copilot["sandbox"]["mxcEnabled"] != true || timeout >= 2000 {
+        return Err(FaradayError::fail_closed("Copilot CLI policy missing MXC or <2s timeout"));
+    }
+
+    // 6. Gemini CLI
     let gemini: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("gemini-cli/settings.json"))?,
     )
@@ -462,16 +497,24 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
         return Err(FaradayError::fail_closed("Gemini CLI missing disableYoloMode: true"));
     }
 
+    // 7. OpenCode
     let opencode: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("opencode/linux-opencode.json"))?,
     )
     .map_err(|e| FaradayError::fail_closed(format!("invalid opencode JSON: {e}")))?;
+    let oc_reg = fs::read_to_string(out_dir.join("opencode/OpenCode-Policies.reg"))?;
     if opencode["policies"][0]["action"] != "external_directory"
         || opencode["policies"][0]["effect"] != "deny"
+        || !oc_reg.contains("HKLM") && !oc_reg.contains("HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\opencode")
     {
-        return Err(FaradayError::fail_closed("OpenCode policy missing external_directory deny"));
+        return Err(FaradayError::fail_closed("OpenCode policy missing external_directory deny or HKLM registry key"));
     }
 
+    // 8. omp / Cline / Goose
+    let omp_ts = fs::read_to_string(out_dir.join("omp-cline-goose/omp-hook/.omp/hooks/pre/faraday.ts"))?;
+    if !omp_ts.contains("throw new Error") {
+        return Err(FaradayError::fail_closed("omp hook missing fail-closed throw"));
+    }
     let cline: Value = serde_json::from_str(
         &fs::read_to_string(out_dir.join("omp-cline-goose/cline-managed.json"))?,
     )
@@ -479,12 +522,20 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
     if cline["yoloModeAllowed"] != false {
         return Err(FaradayError::fail_closed("Cline missing yoloModeAllowed: false"));
     }
-
     let goose_raw = fs::read_to_string(out_dir.join("omp-cline-goose/goose-policy.yaml"))?;
-    let _goose: serde_yaml::Value = serde_yaml::from_str(&goose_raw)
+    let goose: serde_yaml::Value = serde_yaml::from_str(&goose_raw)
         .map_err(|e| FaradayError::fail_closed(format!("invalid goose YAML: {e}")))?;
-    if !goose_raw.contains("on_failure: block") {
-        return Err(FaradayError::fail_closed("Goose missing on_failure: block"));
+    if goose["hooks"]["pre_tool"]["on_failure"].as_str() != Some("block") {
+        return Err(FaradayError::fail_closed("Goose missing hooks.pre_tool.on_failure: block"));
+    }
+
+    // 9. Portable Agent Plugins 1.1.0
+    let ap: Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("agent-plugins-1.1.0/hooks.json"))?,
+    )
+    .map_err(|e| FaradayError::fail_closed(format!("invalid agent-plugins JSON: {e}")))?;
+    if ap["version"] != "1.1.0" || ap["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] != "block" {
+        return Err(FaradayError::fail_closed("Agent Plugins 1.1.0 hooks.json incomplete"));
     }
 
     Ok(())

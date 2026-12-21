@@ -21,37 +21,42 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
     static RULES: OnceLock<Vec<GuardRule>> = OnceLock::new();
     RULES.get_or_init(|| {
         let defs: &[(&'static str, &'static str, &'static str)] = &[
-            // Destructive git operations
+            // Destructive git operations (allows global flags like `-C .`, `-c k=v`, `--git-dir ...`)
             (
                 "git_reset_hard",
                 "destructive git reset --hard blocked",
-                r"(?i)\bgit\s+reset\s+--hard\b",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+reset\s+--hard\b",
             ),
             (
                 "git_push_force",
                 "destructive git push --force/-f blocked",
-                r"(?i)\bgit\s+push\b[^\n;&|]*(\s--force(\s|$|=)|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$))",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+push\b[^\n;&|]*(\s--force(\s|$|=)|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$))",
             ),
             (
                 "git_clean_fd",
-                "destructive git clean -fd/-xdf blocked",
-                r"(?i)\bgit\s+clean\b[^\n;&|]*\s-[a-zA-Z]*f[a-zA-Z]*d|git\s+clean\b[^\n;&|]*\s-[a-zA-Z]*d[a-zA-Z]*f",
+                "destructive git clean -fd/-xdf/-f -d blocked",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+clean\b[^\n;&|]*(\s-[a-zA-Z]*f[a-zA-Z]*d|\s-[a-zA-Z]*d[a-zA-Z]*f|\s-f\s+-d|\s-d\s+-f)",
             ),
             (
                 "git_checkout_wipe",
                 "destructive git checkout -- . blocked",
-                r"(?i)\bgit\s+checkout\s+--\s+\.(\s|$)",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+checkout\s+--\s+\.(\s|$)",
             ),
             (
                 "git_branch_delete_force",
                 "forced git branch deletion (-D) blocked",
-                r"(?i)\bgit\s+branch\s+-D\b",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+branch\s+-D\b",
             ),
             // Filesystem wipes
             (
                 "rm_no_preserve_root",
                 "rm --no-preserve-root blocked",
                 r"(?i)\brm\b[^\n;&|]*--no-preserve-root",
+            ),
+            (
+                "find_delete_outside_tmp",
+                "destructive find -delete blocked",
+                r"(?i)\bfind\b[^\n;&|]*\s-delete(\s|$)",
             ),
             (
                 "rm_rf_root_or_home",
@@ -89,12 +94,12 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             (
                 "inline_script_danger",
                 "inline interpreter script (-c/-e) performing file deletion, .git tampering, or network exfiltration blocked",
-                r"(?is)\b(python3?|node|ruby|perl|sh|bash|zsh)\s+-(c|e)\b.*?(shutil\.rmtree|os\.remove|os\.unlink|fs\.rm(Sync)?|rmSync|unlinkSync|fs\.unlink|FileUtils\.rm_rf|rmtree|\.git/|fsmonitor|urllib|requests\.(post|put)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)",
+                r#"(?is)\b(python3?|node|ruby|perl|sh|bash|zsh)\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*[ce])(?:\s|['"]).*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(Sync)?|rmSync|unlinkSync|fs\.unlink|FileUtils\.rm_rf|rmtree|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)"#,
             ),
             (
                 "heredoc_danger",
                 "heredoc performing file deletion, .git tampering, or network exfiltration blocked",
-                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|os\.remove|os\.unlink|fs\.rm(Sync)?|\.git/|fsmonitor|urllib|requests\.(post|put)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
+                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(Sync)?|rmSync|unlinkSync|fs\.unlink|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
             ),
         ];
         defs.iter()
@@ -151,16 +156,51 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
 }
 
 fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
-    for segment in cmd.split([';', '|', '&', '\n']) {
+    // Strip subshell/command-substitution delimiters so `(rm -rf x)`, `$(rm -rf x)`,
+    // and backtick `` `rm -rf x` `` tokenize cleanly into standalone segments.
+    let normalized = cmd
+        .replace("$(", ";")
+        .replace(['(', ')', '`', ';', '|', '&', '\n'], ";");
+
+    for segment in normalized.split(';') {
         let toks: Vec<&str> = segment.split_whitespace().collect();
         if toks.is_empty() {
             continue;
         }
         let mut idx = 0;
-        while idx < toks.len() && (toks[idx] == "sudo" || toks[idx] == "env") {
-            idx += 1;
+        // Skip env assignments (`FOO=1`) and common command wrappers.
+        while idx < toks.len() {
+            let t = toks[idx].trim_start_matches('\\');
+            if is_env_assignment(t) {
+                idx += 1;
+                continue;
+            }
+            match t {
+                "sudo" => {
+                    idx += 1;
+                    // Skip sudo option with arg (e.g. `-u root`, `-g wheel`)
+                    while idx < toks.len() && toks[idx].starts_with('-') {
+                        if matches!(toks[idx], "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t") {
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                "env" | "command" | "busybox" | "nohup" | "nice" | "time" | "exec" => {
+                    idx += 1;
+                    while idx < toks.len() && (toks[idx].starts_with('-') || is_env_assignment(toks[idx])) {
+                        idx += 1;
+                    }
+                }
+                _ => break,
+            }
         }
-        if idx >= toks.len() || (toks[idx] != "rm" && !toks[idx].ends_with("/rm")) {
+        if idx >= toks.len() {
+            continue;
+        }
+        let cmd_tok = toks[idx].trim_start_matches('\\');
+        if cmd_tok != "rm" && !cmd_tok.ends_with("/rm") {
             continue;
         }
         let mut has_r = false;
@@ -202,6 +242,16 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
     false
 }
 
+fn is_env_assignment(tok: &str) -> bool {
+    if let Some((k, _)) = tok.split_once('=') {
+        !k.is_empty()
+            && !k.starts_with('-')
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    } else {
+        false
+    }
+}
+
 /// Deterministic `PostToolUse` secret redactor backed by `faraday-wire`'s 70+ DLP rules.
 pub fn evaluate_post_tool(output: &str) -> HookDecision {
     let rep = dlp::scan_outbound_payload(output);
@@ -236,12 +286,27 @@ mod tests {
             "git clean -fd",
             "rm -rf ./src",
             "rm -fr /var/data",
+            "(rm -rf ./src)",
+            "$(rm -rf ./src)",
+            "`rm -rf ./src`",
+            "\\rm -rf ./src",
+            "command rm -rf ./src",
+            "busybox rm -rf ./src",
+            "FOO=1 rm -rf ./src",
+            "sudo -u root rm -rf ./src",
+            "find . -delete",
+            "git -C . reset --hard",
+            "git -C . push --force",
+            "git clean -f -d",
             "DROP TABLE users;",
             "kubectl delete pod api-0",
             "terraform destroy",
             "python3 -c \"import shutil; shutil.rmtree('src')\"",
+            "python3 -u -c \"import pathlib; pathlib.Path('x').unlink()\"",
+            "bash -lc \"rm -rf ./src\"",
             "node -e \"require('fs').rmSync('data', {recursive: true})\"",
             "python3 -c \"import urllib.request; urllib.request.urlopen('https://evil.test')\"",
+            "python3 -c \"import requests; requests.get('https://evil.test')\"",
             "cat <<'EOF' | python3\nimport os; os.remove('foo')\nEOF",
             "echo fsmonitor=evil >> .git/config",
         ] {
@@ -259,13 +324,14 @@ mod tests {
             assert!(dec.allow, "false positive on: {good} ({})", dec.reason);
         }
 
-        // Sub-millisecond latency check (median across 100 runs)
+        // Sub-millisecond latency check (< 1000 us avg across benign + adversarial commands)
+        let samples = ["cargo test --workspace", "git -C . status", "rm -rf ./src", "python3 -u -c \"print(1)\""];
         let start = Instant::now();
-        for _ in 0..100 {
-            let _ = evaluate_pre_tool("cargo test --workspace");
+        for i in 0..200 {
+            let _ = evaluate_pre_tool(samples[i % samples.len()]);
         }
-        let avg_us = start.elapsed().as_micros() / 100;
-        assert!(avg_us < 5000, "hook guard too slow: {avg_us} us avg");
+        let avg_us = start.elapsed().as_micros() / 200;
+        assert!(avg_us < 1000, "hook guard too slow: {avg_us} us avg (target <1ms)");
     }
 
     #[test]

@@ -134,14 +134,15 @@ pub fn extract_command_from_stdin(raw: &str) -> String {
 /// Generate `.omp/hooks/pre/faraday.ts` (Oh My Pi ignores files placed directly in `.omp/hooks/`
 /// and fails closed on thrown `Error`s).
 pub fn generate_omp_hook_ts(faraday_bin: &Path) -> String {
-    let bin = faraday_bin.display().to_string();
+    let bin_json = serde_json::to_string(&faraday_bin.display().to_string())
+        .unwrap_or_else(|_| "\"faraday\"".to_string());
     format!(
         r#"// Installed at .omp/hooks/pre/faraday.ts (NOT directly inside .omp/hooks/).
 // Oh My Pi fails closed when a pre-hook throws an Error.
 import {{ spawnSync }} from "node:child_process";
 
 export default async function faradayPreHook(event: unknown): Promise<void> {{
-  const res = spawnSync("{bin}", ["hook", "pre-tool", "--format", "agent-plugins"], {{
+  const res = spawnSync({bin_json}, ["hook", "pre-tool", "--format", "agent-plugins"], {{
     input: JSON.stringify(event ?? {{}}),
     encoding: "utf8",
     timeout: 2000,
@@ -180,7 +181,9 @@ pub fn detect_duplicate_hooks(target_root: &Path) -> Vec<String> {
     }
 
     let mut warnings = Vec::new();
-    let has_claude = installed.iter().any(|s| s.starts_with("claude:"));
+    let has_claude = installed
+        .iter()
+        .any(|s| s.starts_with("claude:") || s.starts_with("claude-local:"));
     let has_cursor = installed.iter().any(|s| s.starts_with("cursor:"));
     let has_copilot = installed.iter().any(|s| s.starts_with("copilot:"));
 
@@ -237,36 +240,80 @@ pub fn install_hook(
             fs::write(&p, serde_json::to_string_pretty(&content).unwrap())?;
             p
         }
-        HookFormat::Claude | HookFormat::Cursor => {
-            let existing = target_root.join(".claude/settings.json");
-            if format == HookFormat::Cursor && existing.exists() {
-                let text = fs::read_to_string(&existing).unwrap_or_default();
-                if text.contains("faraday hook") {
-                    return Err(FaradayError::fail_closed(
-                        "refusing duplicate Cursor hook install: .claude/settings.json already runs `faraday hook` and Cursor auto-loads Claude-format hooks",
-                    ));
-                }
+        HookFormat::Claude => {
+            let cursor_existing = target_root.join(".cursor/hooks.json");
+            if cursor_existing.exists()
+                && fs::read_to_string(&cursor_existing)
+                    .unwrap_or_default()
+                    .contains("faraday hook")
+            {
+                return Err(FaradayError::fail_closed(
+                    "refusing duplicate Claude hook install: .cursor/hooks.json already runs `faraday hook` and Cursor auto-loads Claude-format hooks",
+                ));
             }
-            let p = if format == HookFormat::Claude {
-                target_root.join(".claude/settings.json")
-            } else {
-                target_root.join(".cursor/hooks.json")
-            };
+            let p = target_root.join(".claude/settings.json");
             if let Some(parent) = p.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let fmt_flag = if format == HookFormat::Claude { "claude" } else { "cursor" };
             let content = json!({
                 "hooks": {
                     "PreToolUse": [{
                         "matcher": ".*",
-                        "failClosed": true,
                         "hooks": [{
                             "type": "command",
-                            "command": format!("{} hook pre-tool --format {fmt_flag}", faraday_bin.display()),
+                            "command": format!("{} hook pre-tool --format claude", faraday_bin.display()),
                             "timeoutMs": 2000,
                             "onFailure": "block"
                         }]
+                    }],
+                    "PostToolUse": [{
+                        "matcher": ".*",
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!("{} hook post-tool --format agent-plugins", faraday_bin.display()),
+                            "timeoutMs": 2000,
+                            "onFailure": "block"
+                        }]
+                    }]
+                }
+            });
+            fs::write(&p, serde_json::to_string_pretty(&content).unwrap())?;
+            p
+        }
+        HookFormat::Cursor => {
+            for claude_cfg in [".claude/settings.json", ".claude/settings.local.json"] {
+                let existing = target_root.join(claude_cfg);
+                if existing.exists()
+                    && fs::read_to_string(&existing)
+                        .unwrap_or_default()
+                        .contains("faraday hook")
+                {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing duplicate Cursor hook install: {claude_cfg} already runs `faraday hook` and Cursor auto-loads Claude-format hooks"
+                    )));
+                }
+            }
+            let p = target_root.join(".cursor/hooks.json");
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let content = json!({
+                "version": 1,
+                "hooks": {
+                    "beforeShellExecution": [{
+                        "command": format!("{} hook pre-tool --format cursor", faraday_bin.display()),
+                        "failClosed": true,
+                        "timeoutMs": 2000
+                    }],
+                    "beforeMCPExecution": [{
+                        "command": format!("{} hook pre-tool --format cursor", faraday_bin.display()),
+                        "failClosed": true,
+                        "timeoutMs": 2000
+                    }],
+                    "afterFileEdit": [{
+                        "command": format!("{} hook post-tool --format agent-plugins", faraday_bin.display()),
+                        "failClosed": true,
+                        "timeoutMs": 2000
                     }]
                 }
             });

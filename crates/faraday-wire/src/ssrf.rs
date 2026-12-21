@@ -23,8 +23,8 @@ fn validate_ipv4(ip: Ipv4Addr) -> Result<(), String> {
     if ip.is_loopback() {
         return Err(format!("SSRF blocked: loopback IP {ip}"));
     }
-    if ip.is_unspecified() {
-        return Err(format!("SSRF blocked: unspecified IP {ip}"));
+    if ip.is_unspecified() || oct[0] == 0 {
+        return Err(format!("SSRF blocked: unspecified/this-network IP {ip}"));
     }
     if oct[0] == 169 && oct[1] == 254 && oct[2] == 169 && oct[3] == 254 {
         return Err("SSRF blocked: cloud metadata endpoint 169.254.169.254".to_string());
@@ -64,6 +64,10 @@ fn validate_ipv6(ip: Ipv6Addr) -> Result<(), String> {
     // Deprecated IPv4-compatible IPv6 `::/96` (e.g. `::127.0.0.1`)
     if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
         return Err(format!("SSRF blocked: IPv4-compatible IPv6 {ip}"));
+    }
+    // IPv4-translated addresses `::ffff:0:0:0/96` (e.g. `::ffff:0:127.0.0.1`)
+    if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0 {
+        return Err(format!("SSRF blocked: IPv4-translated IPv6 {ip}"));
     }
     // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
     if seg[0] == 0x0064 && seg[1] == 0xff9b {
@@ -167,6 +171,8 @@ mod tests {
         assert!(resolve_and_validate("64:ff9b::7f00:1", 80, None).is_err());
         assert!(resolve_and_validate("2002:7f00:1::", 80, None).is_err());
         assert!(resolve_and_validate("::127.0.0.1", 80, None).is_err());
+        assert!(resolve_and_validate("0.1.2.3", 80, None).is_err());
+        assert!(resolve_and_validate("::ffff:0:127.0.0.1", 80, None).is_err());
 
         // DNS rebinding simulation: attacker domain resolves to 127.0.0.1
         let mut dns = HashMap::new();
