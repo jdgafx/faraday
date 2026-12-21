@@ -1,0 +1,540 @@
+use bytes::Bytes;
+use faraday_core::{
+    collect_live_telemetry, verify_home_receipts, FaradayError, Policy, Result, SelftestReport,
+};
+use faraday_hooks::{
+    evaluate_post_tool, evaluate_pre_tool, export_mdm_bundle, format_post_tool, format_pre_tool,
+    HookFormat,
+};
+use faraday_sandbox::dry_run_summary;
+use faraday_wire::tls_inspection_status;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Frame, Incoming};
+use hyper::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::fs;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const CSP_HEADER: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
+
+pub type UiSelftestFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = SelftestReport> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct UiConfig {
+    pub faraday_home: PathBuf,
+    pub workspace_root: PathBuf,
+    pub policy: Policy,
+    pub policy_yaml: String,
+    pub faraday_bin: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct UiState {
+    pub cfg: UiConfig,
+    pub port: u16,
+    pub selftest_fn: UiSelftestFn,
+    pub selftest_running: Arc<Mutex<bool>>,
+    pub last_selftest: Arc<Mutex<Option<SelftestReport>>>,
+}
+
+type RespBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+fn full_body(data: impl Into<Bytes>) -> RespBody {
+    Full::new(data.into()).boxed()
+}
+
+fn with_security_headers(mut resp: Response<RespBody>) -> Response<RespBody> {
+    let h = resp.headers_mut();
+    h.insert(CONTENT_SECURITY_POLICY, CSP_HEADER.parse().unwrap());
+    h.insert(X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    h.insert(X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(REFERRER_POLICY, "no-referrer".parse().unwrap());
+    resp
+}
+
+fn json_response(status: StatusCode, val: Value) -> Response<RespBody> {
+    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    let resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(full_body(bytes))
+        .unwrap();
+    with_security_headers(resp)
+}
+
+fn html_response(html: &'static str) -> Response<RespBody> {
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(full_body(Bytes::from_static(html.as_bytes())))
+        .unwrap();
+    with_security_headers(resp)
+}
+
+fn is_allowed_host(host_hdr: &str, port: u16) -> bool {
+    let h = host_hdr.trim().to_ascii_lowercase();
+    let allowed = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+    ];
+    allowed.iter().any(|a| h == *a)
+}
+
+fn is_allowed_origin(origin_hdr: &str, port: u16) -> bool {
+    let o = origin_hdr.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
+}
+
+/// Bind strictly to loopback `127.0.0.1:<port>` (fail-closed if non-loopback requested).
+pub async fn start_ui_server(
+    bind_addr: SocketAddr,
+    cfg: UiConfig,
+    selftest_fn: UiSelftestFn,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    if !matches!(bind_addr.ip(), IpAddr::V4(v4) if v4.is_loopback()) {
+        return Err(FaradayError::fail_closed(format!(
+            "faraday ui refuses non-loopback bind address '{bind_addr}' (security invariant: bind 127.0.0.1 only)"
+        )));
+    }
+
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| FaradayError::fail_closed(format!("failed to bind UI server on {bind_addr}: {e}")))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| FaradayError::fail_closed(format!("failed to get UI local_addr: {e}")))?;
+
+    let state = Arc::new(UiState {
+        cfg,
+        port: local_addr.port(),
+        selftest_fn,
+        selftest_running: Arc::new(Mutex::new(false)),
+        last_selftest: Arc::new(Mutex::new(None)),
+    });
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let s = Arc::clone(&st);
+                    async move { Ok::<_, Infallible>(route_request(req, s).await) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    Ok((local_addr, handle))
+}
+
+async fn read_body_limited(req: Request<Incoming>, limit: usize) -> std::result::Result<Vec<u8>, String> {
+    let body = req.into_body();
+    let collected = body
+        .collect()
+        .await
+        .map_err(|e| format!("failed to read request body: {e}"))?;
+    let bytes = collected.to_bytes();
+    if bytes.len() > limit {
+        return Err(format!("request body exceeds {limit} byte limit"));
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<RespBody> {
+    // 1. DNS-rebinding defense: validate Host header on every request
+    if let Some(host_val) = req.headers().get(HOST) {
+        let host_str = host_val.to_str().unwrap_or("");
+        if !is_allowed_host(host_str, state.port) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "DNS rebinding blocked: invalid Host header" }),
+            );
+        }
+    }
+
+    // 2. CSRF defense: validate Origin header on state-changing POST requests
+    if req.method() == Method::POST {
+        if let Some(orig) = req.headers().get(ORIGIN) {
+            let orig_str = orig.to_str().unwrap_or("");
+            if !is_allowed_origin(orig_str, state.port) {
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "CSRF blocked: cross-origin POST rejected" }),
+                );
+            }
+        }
+    }
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    match (method, path.as_str()) {
+        (Method::GET, "/") | (Method::GET, "/index.html") => html_response(INDEX_HTML),
+        (Method::GET, "/api/overview") => {
+            let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
+            let dry_run_json: Value = dry_run_summary(&state.cfg.policy, &state.cfg.workspace_root, false)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let tls_status = tls_inspection_status(&state.cfg.faraday_home);
+            let running = *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
+            let last_st = state.last_selftest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "faraday_home": state.cfg.faraday_home.display().to_string(),
+                    "workspace_root": state.cfg.workspace_root.display().to_string(),
+                    "tls_status": tls_status,
+                    "dry_run": dry_run_json,
+                    "policy": state.cfg.policy,
+                    "telemetry": telemetry,
+                    "selftest": {
+                        "running": running,
+                        "report": last_st
+                    }
+                }),
+            )
+        }
+        (Method::GET, "/api/audit") => {
+            let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
+            json_response(StatusCode::OK, serde_json::to_value(telemetry).unwrap_or(Value::Null))
+        }
+        (Method::POST, "/api/verify-receipts") => {
+            let rep = verify_home_receipts(&state.cfg.faraday_home);
+            json_response(StatusCode::OK, serde_json::to_value(rep).unwrap_or(Value::Null))
+        }
+        (Method::GET, "/api/policy") => json_response(
+            StatusCode::OK,
+            json!({
+                "yaml": state.cfg.policy_yaml,
+                "policy": state.cfg.policy
+            }),
+        ),
+        (Method::POST, "/api/policy/validate") => {
+            let bytes = match read_body_limited(req, 128 * 1024).await {
+                Ok(b) => b,
+                Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "valid": false, "error": e })),
+            };
+            #[derive(Deserialize)]
+            struct Payload {
+                yaml: String,
+            }
+            let payload: Payload = match serde_json::from_slice(&bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "valid": false, "error": format!("invalid JSON: {e}") }),
+                    )
+                }
+            };
+            match Policy::from_yaml_str(&payload.yaml) {
+                Ok(p) => json_response(StatusCode::OK, json!({ "valid": true, "policy": p })),
+                Err(e) => json_response(
+                    StatusCode::OK,
+                    json!({ "valid": false, "error": e.to_string() }),
+                ),
+            }
+        }
+        (Method::GET, "/api/mdm") => handle_get_mdm(&state.cfg.policy, Path::new("faraday")),
+        (Method::POST, "/api/hook/test") => handle_hook_test(req).await,
+        (Method::POST, "/api/selftest") => handle_run_selftest(state).await,
+        (Method::GET, "/api/stream") => handle_sse_stream(state),
+        _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" })),
+    }
+}
+
+fn handle_get_mdm(policy: &Policy, faraday_bin: &Path) -> Response<RespBody> {
+    let tmp = match tempfile::tempdir() {
+        Ok(t) => t,
+        Err(e) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("tempdir error: {e}") }),
+            )
+        }
+    };
+    let rep = match export_mdm_bundle(tmp.path(), policy, faraday_bin) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            )
+        }
+    };
+    let mut harnesses = Vec::new();
+    for h in &rep.harnesses {
+        let prefix = format!("{h}/");
+        let mut files = Vec::new();
+        for rel in &rep.files_written {
+            if rel.starts_with(&prefix) {
+                let content = fs::read_to_string(tmp.path().join(rel)).unwrap_or_default();
+                files.push(json!({
+                    "path": rel,
+                    "name": Path::new(rel).file_name().and_then(|n| n.to_str()).unwrap_or(rel),
+                    "content": content
+                }));
+            }
+        }
+        harnesses.push(json!({ "name": h, "files": files }));
+    }
+    json_response(
+        StatusCode::OK,
+        json!({
+            "harnesses": harnesses,
+            "total_files": rep.files_written.len(),
+            "warnings": rep.warnings
+        }),
+    )
+}
+
+async fn handle_hook_test(req: Request<Incoming>) -> Response<RespBody> {
+    let bytes = match read_body_limited(req, 64 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": e })),
+    };
+    #[derive(Deserialize)]
+    struct HookReq {
+        mode: String,
+        input: String,
+    }
+    let body: HookReq = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid JSON: {e}") })),
+    };
+
+    let start = Instant::now();
+    if body.mode == "post" {
+        let dec = evaluate_post_tool(&body.input);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let ap = format_post_tool(HookFormat::AgentPlugins, &dec);
+        let cl = format_post_tool(HookFormat::Claude, &dec);
+        json_response(
+            StatusCode::OK,
+            json!({
+                "mode": "post",
+                "elapsed_us": elapsed_us,
+                "decision": dec,
+                "adapters": {
+                    "agent_plugins": ap,
+                    "claude": cl
+                }
+            }),
+        )
+    } else {
+        let dec = evaluate_pre_tool(&body.input);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let ap = format_pre_tool(HookFormat::AgentPlugins, &dec);
+        let cl = format_pre_tool(HookFormat::Claude, &dec);
+        let cu = format_pre_tool(HookFormat::Cursor, &dec);
+        json_response(
+            StatusCode::OK,
+            json!({
+                "mode": "pre",
+                "elapsed_us": elapsed_us,
+                "decision": dec,
+                "adapters": {
+                    "agent_plugins": ap,
+                    "claude": cl,
+                    "cursor": cu
+                }
+            }),
+        )
+    }
+}
+
+async fn handle_run_selftest(state: Arc<UiState>) -> Response<RespBody> {
+    {
+        let mut running = state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
+        if *running {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({ "error": "selftest is already running" }),
+            );
+        }
+        *running = true;
+    }
+
+    let report = (state.selftest_fn)().await;
+    {
+        *state.last_selftest.lock().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+    json_response(StatusCode::OK, serde_json::to_value(report).unwrap_or(Value::Null))
+}
+
+fn handle_sse_stream(state: Arc<UiState>) -> Response<RespBody> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(8);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let snap = collect_live_telemetry(&state.cfg.faraday_home);
+            let running = *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
+            let payload = json!({
+                "telemetry": snap,
+                "selftest_running": running
+            });
+            let msg = format!("event: telemetry\ndata: {payload}\n\n");
+            if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    struct ChannelStream(tokio::sync::mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>);
+    impl hyper::body::Body for ChannelStream {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(ChannelStream(rx).boxed())
+        .unwrap();
+    with_security_headers(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn http_raw(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf).await;
+        buf
+    }
+
+    fn dummy_selftest() -> UiSelftestFn {
+        Arc::new(|| {
+            Box::pin(async {
+                SelftestReport {
+                    total: 1,
+                    passed: 1,
+                    failed: 0,
+                    checks: vec![],
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn rejects_non_loopback_bind_and_blocks_rebinding_and_csrf() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = UiConfig {
+            faraday_home: home.path().to_path_buf(),
+            workspace_root: ws.path().to_path_buf(),
+            policy: Policy::default(),
+            policy_yaml: "version: 1\n".to_string(),
+            faraday_bin: PathBuf::from("faraday"),
+        };
+
+        // 1. Refuse 0.0.0.0 bind (fail-closed)
+        assert!(start_ui_server("0.0.0.0:0".parse().unwrap(), cfg.clone(), dummy_selftest())
+            .await
+            .is_err());
+
+        // 2. Start on 127.0.0.1:0
+        let (addr, handle) = start_ui_server("127.0.0.1:0".parse().unwrap(), cfg, dummy_selftest())
+            .await
+            .unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // 3. Index serves HTML + CSP + X-Frame-Options: DENY
+        let idx = http_raw(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
+        assert!(idx.starts_with("HTTP/1.1 200 OK"), "got {idx}");
+        assert!(idx.to_ascii_lowercase().contains("content-security-policy:"));
+        assert!(idx.to_ascii_lowercase().contains("x-frame-options: deny"));
+
+        // 4. DNS rebinding Host rejected (403)
+        let reb = http_raw(addr, "GET /api/overview HTTP/1.1\r\nHost: evil.attacker.com\r\nConnection: close\r\n\r\n").await;
+        assert!(reb.starts_with("HTTP/1.1 403"), "got {reb}");
+
+        // 5. Cross-origin POST rejected (403)
+        let body = r#"{"mode":"pre","input":"git reset --hard"}"#;
+        let csrf = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.com\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(csrf.starts_with("HTTP/1.1 403"), "got {csrf}");
+
+        // 6. Legitimate hook test blocks git reset --hard and returns adapter JSON
+        let ok_hook = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(ok_hook.starts_with("HTTP/1.1 200 OK"), "got {ok_hook}");
+        assert!(ok_hook.contains("\"allow\":false"), "got {ok_hook}");
+
+        // 7. Legitimate MDM API returns all 9 harnesses
+        let mdm = http_raw(addr, &format!("GET /api/mdm HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
+        assert!(mdm.starts_with("HTTP/1.1 200 OK"));
+        assert!(mdm.contains("claude-code"));
+        assert!(mdm.contains("agent-plugins-1.1.0"));
+
+        // 8. Policy validation API catches invalid schema
+        let bad_yaml = r#"{"yaml":"version: 99\n"}"#;
+        let pol = http_raw(
+            addr,
+            &format!(
+                "POST /api/policy/validate HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_yaml}",
+                bad_yaml.len()
+            ),
+        )
+        .await;
+        assert!(pol.contains("\"valid\":false"), "got {pol}");
+
+        handle.abort();
+    }
+}

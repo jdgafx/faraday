@@ -1,7 +1,8 @@
 use chrono::{Duration, Utc};
 use faraday_ci::{verify_diff, VerifyDiffOptions};
 use faraday_core::{
-    load_or_create_signing_key, verify_receipt_file, NetworkRule, Policy, EXIT_FAIL_CLOSED,
+    load_or_create_signing_key, verify_receipt_file, NetworkRule, Policy, SelftestCheck,
+    SelftestReport, EXIT_FAIL_CLOSED,
 };
 use faraday_hooks::{export_mdm_bundle, validate_mdm_bundle};
 use faraday_sandbox::{
@@ -12,7 +13,6 @@ use faraday_sandbox::{
 use faraday_wire::{serve_uds, PhantomVault, WireState};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fs;
@@ -25,22 +25,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 type HmacSha256 = Hmac<Sha256>;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SelftestCheck {
-    pub id: u8,
-    pub name: String,
-    pub passed: bool,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SelftestReport {
-    pub total: usize,
-    pub passed: usize,
-    pub failed: usize,
-    pub checks: Vec<SelftestCheck>,
-}
 
 fn run_check<F: FnOnce() -> std::result::Result<String, String>>(
     id: u8,

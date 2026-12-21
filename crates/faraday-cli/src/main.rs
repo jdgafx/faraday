@@ -203,6 +203,36 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Launch terminal-optimized management & real-time telemetry TUI.
+    Tui {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long)]
+        render_once: bool,
+        #[arg(long, default_value_t = 120)]
+        width: u16,
+        #[arg(long, default_value_t = 36)]
+        height: u16,
+        #[arg(long, default_value = "overview")]
+        tab: String,
+        #[arg(long)]
+        no_color: bool,
+    },
+    /// Launch embedded localhost-only web GUI & real-time SSE telemetry console.
+    Ui {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        #[arg(long, default_value_t = 48110)]
+        port: u16,
+    },
     #[command(name = "_exec-inner", hide = true)]
     ExecInner {
         spec: PathBuf,
@@ -261,6 +291,45 @@ enum MdmCmd {
         #[arg(long)]
         profile: Option<PathBuf>,
     },
+}
+
+/// Execute `faraday selftest --json` in an isolated child process so TUI/UI never mutate
+/// their own process environment (`HOME`, `SSH_AUTH_SOCK`) or starve Tokio worker threads.
+async fn run_selftest_subprocess(bin: &Path) -> faraday_core::SelftestReport {
+    match tokio::process::Command::new(bin)
+        .args(["selftest", "--json"])
+        .output()
+        .await
+    {
+        Ok(out) => serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            faraday_core::SelftestReport {
+                total: 1,
+                passed: 0,
+                failed: 1,
+                checks: vec![faraday_core::SelftestCheck {
+                    id: 0,
+                    name: "Selftest JSON Parse".to_string(),
+                    passed: false,
+                    detail: format!(
+                        "failed to parse selftest output (status={}): {e} | stderr={}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                }],
+            }
+        }),
+        Err(e) => faraday_core::SelftestReport {
+            total: 1,
+            passed: 0,
+            failed: 1,
+            checks: vec![faraday_core::SelftestCheck {
+                id: 0,
+                name: "Selftest Subprocess".to_string(),
+                passed: false,
+                detail: format!("failed to spawn '{} selftest --json': {e}", bin.display()),
+            }],
+        },
+    }
 }
 
 fn load_policy(profile: Option<&Path>, workspace: Option<&Path>) -> Result<Policy> {
@@ -705,6 +774,77 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 println!();
             }
             Ok(if rep.failed == 0 { 0 } else { 1 })
+        }
+        Commands::Tui {
+            home,
+            workspace,
+            profile,
+            render_once,
+            width,
+            height,
+            tab,
+            no_color,
+        } => {
+            let faraday_home = resolve_faraday_home(home.as_deref())?;
+            let ws = resolve_workspace_root(workspace.as_deref())?;
+            let policy = load_policy(profile.as_deref(), Some(&ws))?;
+            let self_exe = std::env::current_exe()?;
+            let initial_tab = faraday_tui::TuiTab::parse(&tab);
+            let cfg = faraday_tui::TuiConfig {
+                faraday_home,
+                workspace_root: ws,
+                policy,
+                faraday_bin: self_exe.clone(),
+                initial_tab,
+            };
+            if render_once {
+                let nc = no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+                let out = faraday_tui::render_once_string(&cfg, width, height, initial_tab, nc)?;
+                print!("{out}");
+                return Ok(0);
+            }
+            let runner: faraday_tui::SelftestFn = Arc::new(move || {
+                let bin = self_exe.clone();
+                Box::pin(async move { run_selftest_subprocess(&bin).await })
+            });
+            faraday_tui::run_tui(cfg, runner).await?;
+            Ok(0)
+        }
+        Commands::Ui {
+            home,
+            workspace,
+            profile,
+            port,
+        } => {
+            let faraday_home = resolve_faraday_home(home.as_deref())?;
+            let ws = resolve_workspace_root(workspace.as_deref())?;
+            let policy = load_policy(profile.as_deref(), Some(&ws))?;
+            let policy_yaml = if let Some(ref p) = profile {
+                fs::read_to_string(p).unwrap_or_default()
+            } else if ws.join("faraday.yaml").is_file() {
+                fs::read_to_string(ws.join("faraday.yaml")).unwrap_or_default()
+            } else {
+                include_str!("../../../faraday.yaml").to_string()
+            };
+            let self_exe = std::env::current_exe()?;
+            let cfg = faraday_ui::UiConfig {
+                faraday_home,
+                workspace_root: ws,
+                policy,
+                policy_yaml,
+                faraday_bin: self_exe.clone(),
+            };
+            let runner: faraday_ui::UiSelftestFn = Arc::new(move || {
+                let bin = self_exe.clone();
+                Box::pin(async move { run_selftest_subprocess(&bin).await })
+            });
+            let bind_addr: SocketAddr = format!("127.0.0.1:{port}")
+                .parse()
+                .map_err(|e| FaradayError::fail_closed(format!("invalid UI port: {e}")))?;
+            let (bound, handle) = faraday_ui::start_ui_server(bind_addr, cfg, runner).await?;
+            println!("Faraday Console listening on http://{bound} (localhost-only, DNS-rebinding & CSRF protected)");
+            let _ = handle.await;
+            Ok(0)
         }
         Commands::ExecInner { spec, cmd } => {
             #[cfg(target_os = "linux")]

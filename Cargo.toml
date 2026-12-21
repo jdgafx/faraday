@@ -6,6 +6,8 @@ members = [
     "crates/faraday-wire",
     "crates/faraday-hooks",
     "crates/faraday-ci",
+    "crates/faraday-tui",
+    "crates/faraday-ui",
     "crates/faraday-cli",
 ]
 
@@ -23,12 +25,15 @@ faraday-sandbox = { path = "crates/faraday-sandbox" }
 faraday-wire = { path = "crates/faraday-wire" }
 faraday-hooks = { path = "crates/faraday-hooks" }
 faraday-ci = { path = "crates/faraday-ci" }
+faraday-tui = { path = "crates/faraday-tui" }
+faraday-ui = { path = "crates/faraday-ui" }
 
 anyhow = "1.0"
 base64 = "0.22"
 bytes = "1.9"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
 dirs = "5.0"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 globset = "0.4"
@@ -39,6 +44,7 @@ hyper = { version = "1.5", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 libc = "0.2"
 rand = "0.8"
+ratatui = "0.29"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

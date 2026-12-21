@@ -1,0 +1,20 @@
+[package]
+name = "faraday-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Terminal-optimized real-time stats & management TUI for Faraday."
+
+[dependencies]
+faraday-core.workspace = true
+faraday-sandbox.workspace = true
+faraday-wire.workspace = true
+faraday-hooks.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

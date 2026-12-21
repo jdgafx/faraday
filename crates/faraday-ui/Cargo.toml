@@ -1,0 +1,23 @@
+[package]
+name = "faraday-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Embedded localhost precision web GUI & real-time telemetry console for Faraday."
+
+[dependencies]
+faraday-core.workspace = true
+faraday-sandbox.workspace = true
+faraday-wire.workspace = true
+faraday-hooks.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

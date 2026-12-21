@@ -33,7 +33,19 @@ cargo build --release
 
 # Export fail-closed enterprise MDM bundles for all 9 harnesses + Agent Plugins 1.1.0
 ./target/release/faraday mdm export --out ./dist/mdm
+
+# Launch terminal-optimized management & real-time telemetry TUI (NO_COLOR supported)
+./target/release/faraday tui
+./target/release/faraday tui --render-once --tab overview --width 120 --height 36
+
+# Launch embedded localhost-only Web GUI & real-time SSE console (zero external CDN deps)
+./target/release/faraday ui --port 48110
 ```
+
+## Interfaces (Single Static Binary)
+
+- **`faraday tui`** (`crates/faraday-tui`) — `ratatui` terminal console with 5 tabs (`1`–`5` / `Tab`), live 1s telemetry refresh, 60-second 5s-bucket bar chart, `/` receipt search, `v` offline Ed25519 re-verification, `[/]` 9-harness MDM browser (`e` export), `s` async 10-point red-team selftest, `?` help overlay, full `NO_COLOR` support, and `--render-once` headless output.
+- **`faraday ui`** (`crates/faraday-ui`) — Embedded `hyper` localhost-only (`127.0.0.1`) web console with strict DNS-rebinding `Host` check, CSRF `Origin` check, CSP/`X-Frame-Options: DENY` headers, 1s Server-Sent Events (`/api/stream`), live SVG 60s enforcement chart, cryptographic receipt inspector, dry-run `faraday.yaml` schema validator, in-memory 9-harness MDM fleet viewer (Copy/Download), live 10-point selftest trigger, and interactive microsecond `PreToolUse`/`PostToolUse` guard tester.
 
 ## 4 Moving Parts
 
