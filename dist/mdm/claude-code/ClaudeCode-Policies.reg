@@ -1,0 +1,9 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Policies\ClaudeCode]
+"disableBypassPermissionsMode"="disable"
+"disableAutoMode"="disable"
+"allowManagedPermissionRulesOnly"=dword:00000001
+"allowManagedHooksOnly"=dword:00000001
+"allowManagedMcpServersOnly"=dword:00000001
+"forceRemoteSettingsRefresh"=dword:00000001

@@ -1,0 +1,4 @@
+{
+  "_note": "Use inside Docker/microVM workspaces to avoid nested unprivileged user-namespace EPERM crashes.",
+  "enableTerminalSandbox": false
+}

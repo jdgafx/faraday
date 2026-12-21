@@ -1,0 +1,32 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.json",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "faraday hook post-tool --format agent-plugins",
+            "onFailure": "block",
+            "timeoutMs": 2000,
+            "type": "command"
+          }
+        ],
+        "matcher": ".*"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "faraday hook pre-tool --format agent-plugins",
+            "onFailure": "block",
+            "timeoutMs": 2000,
+            "type": "command"
+          }
+        ],
+        "matcher": ".*"
+      }
+    ]
+  },
+  "version": "1.1.0"
+}

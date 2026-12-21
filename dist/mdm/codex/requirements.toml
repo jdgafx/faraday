@@ -1,0 +1,27 @@
+# Deploy to /etc/codex/requirements.toml (or MDM com.openai.codex).
+# CRITICAL: NEVER rely on user-overridable managed_config.toml for security!
+allowed_sandbox_modes = ["read-only", "workspace-write"]
+allow_managed_hooks_only = true
+
+[features]
+computer_use = false
+browser_use = false
+
+[experimental_network]
+managed_allowed_domains_only = true
+allowed_domains = ["api.github.com"]
+
+[permissions.filesystem]
+deny_read = ["~/.ssh", "~/.aws", "~/.config/gcloud", "~/.kube", "~/.docker", "~/.config/sbx/credentials.yaml", ".env", ".env.*", "*.local.json"]
+
+[[prefix_rule]]
+pattern = ["git", "push", "--force"]
+decision = "forbidden"
+
+[[prefix_rule]]
+pattern = ["git", "reset", "--hard"]
+decision = "forbidden"
+
+[[prefix_rule]]
+pattern = ["rm", "-rf"]
+decision = "forbidden"

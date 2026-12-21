@@ -1,0 +1,4 @@
+[[rule]]
+action = "shell"
+deny_patterns = ["git reset --hard", "git push --force", "rm -rf"]
+on_failure = "block"

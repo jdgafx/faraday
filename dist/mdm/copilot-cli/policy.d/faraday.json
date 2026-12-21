@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "_warning": "Keep execution local and <2s; Copilot hook timeouts and HTTP hooks fail open!",
+        "command": "faraday hook pre-tool --format agent-plugins",
+        "execution": "host-local",
+        "timeoutMs": 1800,
+        "type": "command"
+      }
+    ]
+  },
+  "mcpWrapRequired": true,
+  "nonDisableable": true,
+  "policyVersion": 1,
+  "sandbox": {
+    "mxcEnabled": true
+  }
+}

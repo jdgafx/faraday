@@ -1,0 +1,31 @@
+{
+  "policies": [
+    {
+      "action": "external_directory",
+      "effect": "deny",
+      "resource": "*"
+    },
+    {
+      "action": "shell",
+      "effect": "deny",
+      "resource": "git push --force*"
+    },
+    {
+      "action": "shell",
+      "effect": "deny",
+      "resource": "git reset --hard*"
+    },
+    {
+      "action": "shell",
+      "effect": "deny",
+      "resource": "rm -rf*"
+    }
+  ],
+  "sso": {
+    "oidcGatewayRequired": true
+  },
+  "subagents": {
+    "allowEscalation": false,
+    "inheritDenyPolicies": true
+  }
+}

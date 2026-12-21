@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "faraday hook post-tool --format agent-plugins",
+        "failClosed": true,
+        "timeoutMs": 2000
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "command": "faraday hook pre-tool --format cursor",
+        "failClosed": true,
+        "timeoutMs": 2000
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "faraday hook pre-tool --format cursor",
+        "failClosed": true,
+        "timeoutMs": 2000
+      }
+    ]
+  },
+  "version": 1
+}

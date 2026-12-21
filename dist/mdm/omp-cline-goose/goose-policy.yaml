@@ -1,0 +1,6 @@
+version: 1
+hooks:
+  pre_tool:
+    command: faraday hook pre-tool --format agent-plugins
+    on_failure: block
+    timeout_ms: 2000

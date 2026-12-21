@@ -1,0 +1,8 @@
+{
+  "mcp": {
+    "allowed": []
+  },
+  "security": {
+    "disableYoloMode": true
+  }
+}

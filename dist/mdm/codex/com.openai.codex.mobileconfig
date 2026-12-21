@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>PayloadIdentifier</key><string>com.openai.codex</string>
+  <key>allow_managed_hooks_only</key><true/>
+</dict></plist>

@@ -1,0 +1,5 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\Software\Policies\GitHub\Copilot]
+"EnforceManagedPolicy"=dword:00000001
+"RequireMxcSandbox"=dword:00000001

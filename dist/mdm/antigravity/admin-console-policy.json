@@ -1,0 +1,9 @@
+{
+  "_note": "enableTerminalSandbox is OFF by default on Enterprise presets; keep true on workstations.",
+  "enableTerminalSandbox": true,
+  "requiredHooks": {
+    "PostToolUse": "faraday hook post-tool --format agy",
+    "PreToolUse": "faraday hook pre-tool --format agy",
+    "onFailure": "block"
+  }
+}
