@@ -1,0 +1,15 @@
+pub mod dlp;
+pub mod mcp;
+pub mod proxy;
+pub mod sanitizer;
+pub mod ssrf;
+pub mod tls;
+pub mod vault;
+
+pub use dlp::{contains_secret, rule_count, scan_outbound_payload, DlpMatch, DlpReport};
+pub use mcp::{check_http_mcp_endpoint, rewrite_mcp_config, run_stdio_mcp_wrap, McpFirewallState};
+pub use proxy::{serve_tcp, serve_uds, WireState};
+pub use sanitizer::{sanitize_inbound_text, InjectionReport};
+pub use ssrf::{resolve_and_validate, validate_egress_ip};
+pub use tls::{init_local_ca, mint_host_server_config, tls_inspection_status, LocalCaPaths};
+pub use vault::PhantomVault;

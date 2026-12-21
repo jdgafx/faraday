@@ -1,0 +1,32 @@
+[package]
+name = "faraday-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified Faraday CLI and 10-point live red-team selftest suite."
+
+[[bin]]
+name = "faraday"
+path = "src/main.rs"
+
+[dependencies]
+faraday-core.workspace = true
+faraday-sandbox.workspace = true
+faraday-wire.workspace = true
+faraday-hooks.workspace = true
+faraday-ci.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

@@ -1,0 +1,237 @@
+use faraday_core::{FaradayError, Policy, Result};
+use std::path::{Path, PathBuf};
+
+/// Escape a string for safe inclusion in a macOS Seatbelt (SBPL) double-quoted literal.
+fn sbpl_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Expand leading `~/` against the provided home directory.
+fn expand_home(pattern: &str, home: &Path) -> String {
+    if let Some(rest) = pattern.strip_prefix("~/") {
+        home.join(rest).display().to_string()
+    } else if pattern == "~" {
+        home.display().to_string()
+    } else {
+        pattern.to_string()
+    }
+}
+
+/// Generate a deny-first macOS Seatbelt (`.sb`) profile.
+///
+/// Critical ordering invariant: ALL `deny file-read* file-write*` and `deny file-write*` rules
+/// for intra-repo protected subpaths (`.git/config`, `.git/hooks`, `.envrc`, `.vscode`,
+/// `.<agent>/`, `.env*`, `*.local.json`, `tests`) and host credential paths are appended **LAST**
+/// so they override the repo-wide `(allow file-read* file-write* (subpath "<repo>"))`.
+pub fn generate_seatbelt_profile(
+    policy: &Policy,
+    workspace_root: &Path,
+    home_dir: &Path,
+    allow_test_edits: bool,
+    proxy_port: Option<u16>,
+) -> String {
+    let ws = sbpl_escape(&workspace_root.display().to_string());
+    let mut lines: Vec<String> = vec![
+        "(version 1)".to_string(),
+        ";; Faraday deny-first macOS Seatbelt profile".to_string(),
+        "(deny default)".to_string(),
+        "".to_string(),
+        ";; Block LaunchServices escapes (prevents `open` from breaking out of sandbox)".to_string(),
+        "(deny lsopen)".to_string(),
+        "".to_string(),
+        ";; Core process & system read-only runtime".to_string(),
+        "(allow process-exec process-fork signal (target self))".to_string(),
+        "(allow sysctl-read)".to_string(),
+        "(allow mach-lookup (global-name \"com.apple.system.logger\"))".to_string(),
+        "(allow file-read*".to_string(),
+        "    (literal \"/\")".to_string(),
+        "    (subpath \"/usr\")".to_string(),
+        "    (subpath \"/bin\")".to_string(),
+        "    (subpath \"/sbin\")".to_string(),
+        "    (subpath \"/System\")".to_string(),
+        "    (subpath \"/Library/Frameworks\")".to_string(),
+        "    (subpath \"/opt/homebrew\")".to_string(),
+        "    (subpath \"/private/etc\")".to_string(),
+        "    (subpath \"/dev\")".to_string(),
+        ")".to_string(),
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string(),
+        "(allow file-read* file-write* (subpath \"/private/tmp\"))".to_string(),
+        "".to_string(),
+    ];
+
+    match proxy_port {
+        Some(port) => {
+            lines.push(";; Network: proxy-only via localhost faraday-wire".to_string());
+            lines.push(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            ));
+            lines.push("(deny network-outbound (remote udp \"*:*\"))".to_string());
+            lines.push("(deny network-outbound (remote ip \"169.254.169.254:*\"))".to_string());
+        }
+        None => {
+            lines.push(";; Network: deny-all".to_string());
+            lines.push("(deny network*)".to_string());
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(";; Allow workspace read/write (repo-level baseline)".to_string());
+    lines.push(format!("(allow file-read* file-write* (subpath \"{ws}\"))"));
+    lines.push(String::new());
+
+    // ==== DENY-LAST SECTION (MUST REMAIN AT END OF PROFILE) ====
+    lines.push(";; ==== DENY-LAST INTRA-REPO & HOST SECRET LOCKS ====".to_string());
+
+    for sub in policy.effective_read_only_subpaths(allow_test_edits) {
+        let abs = workspace_root.join(&sub);
+        let esc = sbpl_escape(&abs.display().to_string());
+        if sub.ends_with(".json") || sub.ends_with(".config") || sub == ".git/config" || sub == ".envrc" || sub == ".mcp.json" {
+            lines.push(format!("(deny file-write* (literal \"{esc}\"))"));
+        } else {
+            lines.push(format!(
+                "(deny file-write* (literal \"{esc}\") (subpath \"{esc}\"))"
+            ));
+        }
+    }
+
+    for pattern in &policy.workspace.deny_read_write {
+        if pattern.starts_with("~/") || pattern == "~" || pattern.starts_with('/') {
+            let expanded = expand_home(pattern, home_dir);
+            let esc = sbpl_escape(&expanded);
+            lines.push(format!(
+                "(deny file-read* file-write* (literal \"{esc}\") (subpath \"{esc}\"))"
+            ));
+        } else if pattern == ".env" {
+            let esc = sbpl_escape(&workspace_root.join(".env").display().to_string());
+            lines.push(format!("(deny file-read* file-write* (literal \"{esc}\"))"));
+        } else if let Some(prefix) = pattern.strip_suffix(".*") {
+            let esc_ws = regex_escape_sbpl(&workspace_root.display().to_string());
+            let esc_p = regex_escape_sbpl(prefix);
+            lines.push(format!(
+                "(deny file-read* file-write* (regex #\"^{esc_ws}/(.*/)?{esc_p}\\..*$\"))"
+            ));
+        } else if let Some(suffix) = pattern.strip_prefix('*') {
+            let esc_ws = regex_escape_sbpl(&workspace_root.display().to_string());
+            let esc_s = regex_escape_sbpl(suffix);
+            lines.push(format!(
+                "(deny file-read* file-write* (regex #\"^{esc_ws}/(.*/)?[^/]*{esc_s}$\"))"
+            ));
+        } else {
+            let esc = sbpl_escape(&workspace_root.join(pattern).display().to_string());
+            lines.push(format!(
+                "(deny file-read* file-write* (literal \"{esc}\") (subpath \"{esc}\"))"
+            ));
+        }
+    }
+
+    lines.join("\n") + "\n"
+}
+
+fn regex_escape_sbpl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Locate `/usr/bin/sandbox-exec` on macOS; fail closed if unavailable.
+pub fn find_sandbox_exec() -> Result<PathBuf> {
+    let p = PathBuf::from("/usr/bin/sandbox-exec");
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(FaradayError::fail_closed(
+            "macOS sandbox-exec (/usr/bin/sandbox-exec) not found",
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_seatbelt(
+    policy: &Policy,
+    workspace_root: &Path,
+    command: &[String],
+    allow_test_edits: bool,
+    proxy_port: Option<u16>,
+) -> Result<i32> {
+    use std::process::Command;
+
+    if command.is_empty() {
+        return Err(FaradayError::fail_closed("no command specified"));
+    }
+    let sandbox_exec = find_sandbox_exec()?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| FaradayError::fail_closed("HOME not set"))?;
+    let profile = generate_seatbelt_profile(policy, workspace_root, &home, allow_test_edits, proxy_port);
+
+    let mut cmd = Command::new(sandbox_exec);
+    cmd.arg("-p").arg(profile).arg("--").args(command);
+    cmd.env_clear();
+    for key in &policy.env.strip_all_except {
+        if policy.env.unset_sockets.iter().any(|s| s == key) {
+            continue;
+        }
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(port) = proxy_port {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &proxy_url);
+        cmd.env("HTTPS_PROXY", &proxy_url);
+        cmd.env("NO_PROXY", "localhost,127.0.0.1");
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| FaradayError::fail_closed(format!("failed to exec sandbox-exec: {e}")))?;
+    Ok(status.code().unwrap_or(faraday_core::EXIT_FAIL_CLOSED))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seatbelt_profile_is_deny_first_and_deny_last() {
+        let policy = Policy::default();
+        let profile = generate_seatbelt_profile(
+            &policy,
+            Path::new("/work/repo"),
+            Path::new("/Users/dev"),
+            false,
+            Some(18080),
+        );
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(deny lsopen)"));
+        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
+        assert!(profile.contains("(deny network-outbound (remote ip \"169.254.169.254:*\"))"));
+
+        let allow_pos = profile
+            .find("(allow file-read* file-write* (subpath \"/work/repo\"))")
+            .unwrap();
+        for required_deny in [
+            "(deny file-write* (literal \"/work/repo/.git/config\"))",
+            "(deny file-write* (literal \"/work/repo/.git/hooks\") (subpath \"/work/repo/.git/hooks\"))",
+            "(deny file-write* (literal \"/work/repo/.envrc\"))",
+            "(deny file-write* (literal \"/work/repo/.claude\") (subpath \"/work/repo/.claude\"))",
+            "(deny file-read* file-write* (literal \"/work/repo/.env\"))",
+            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?\\.env\\..*$\"))",
+            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?[^/]*\\.local\\.json$\"))",
+            "(deny file-read* file-write* (literal \"/Users/dev/.ssh\") (subpath \"/Users/dev/.ssh\"))",
+        ] {
+            let pos = profile
+                .find(required_deny)
+                .unwrap_or_else(|| panic!("missing rule: {required_deny}\nProfile:\n{profile}"));
+            assert!(pos > allow_pos, "rule must appear AFTER workspace allow: {required_deny}");
+        }
+    }
+}

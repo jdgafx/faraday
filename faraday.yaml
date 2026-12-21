@@ -1,0 +1,55 @@
+version: 1
+workspace:
+  allow_write: ["."]
+  read_only_subpaths:
+    - ".git/config"
+    - ".git/hooks"
+    - ".envrc"
+    - ".vscode"
+    - ".idea"
+    - ".claude"
+    - ".codex"
+    - ".gemini"
+    - ".omp"
+    - ".agents"
+    - ".cursor"
+    - ".mcp.json"
+    - "tests"
+  deny_read_write:
+    - "~/.ssh"
+    - "~/.aws"
+    - "~/.config/gcloud"
+    - "~/.kube"
+    - "~/.docker"
+    - "~/.config/sbx/credentials.yaml"
+    - ".env"
+    - ".env.*"
+    - "*.local.json"
+env:
+  strip_all_except:
+    - "PATH"
+    - "HOME"
+    - "USER"
+    - "TERM"
+    - "LANG"
+    - "EDITOR"
+    - "HTTP_PROXY"
+    - "HTTPS_PROXY"
+    - "NO_PROXY"
+    - "SSL_CERT_FILE"
+  unset_sockets:
+    - "SSH_AUTH_SOCK"
+    - "GPG_AGENT_INFO"
+    - "DOCKER_HOST"
+network:
+  mode: "proxy-only"
+  rules:
+    - host: "api.github.com"
+      tools: ["gh", "git"]
+      methods: ["GET", "HEAD"]
+      write_paths_allow: []
+limits:
+  max_session_usd: 15.00
+  max_mcp_retries_per_tool: 5
+  max_memory_mb: 8192
+  max_pids: 512

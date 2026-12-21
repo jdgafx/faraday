@@ -1,0 +1,183 @@
+use faraday_core::{FaradayError, Result};
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+/// Minimum safe Docker Sandboxes (`sbx`) version required to block:
+/// - CVE-2026-103916 (symlink host-read escape)
+/// - CVE-2026-136998 (third-party kit API-key exfiltration)
+pub const MIN_SAFE_SBX_VERSION: (u64, u64, u64) = (0, 55, 0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsBackend {
+    Wsl2,
+    OpenShellMxc,
+    HyperVWindowsSandbox,
+    DockerSbx,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendProbe {
+    pub wsl2_available: bool,
+    pub win11_build: Option<u32>,
+    pub openshell_available: bool,
+    pub hyperv_or_sandbox_available: bool,
+    pub docker_sbx_version: Option<String>,
+}
+
+/// Parse a `sbx version` string (e.g. `sbx version v0.55.0`, `0.54.2-beta`, `v0.55.1`)
+/// and hard-refuse `< 0.55.0` with fail-closed error (exit 103).
+pub fn check_sbx_version(version_output: &str) -> Result<(u64, u64, u64)> {
+    let parsed = parse_semver(version_output).ok_or_else(|| {
+        FaradayError::fail_closed(format!(
+            "unable to parse Docker sbx version from '{version_output}'; refusing to run fail-open"
+        ))
+    })?;
+
+    if parsed < MIN_SAFE_SBX_VERSION {
+        return Err(FaradayError::fail_closed(format!(
+            "REFUSED Docker sbx v{}.{}.{} (< v{}.{}.{}): vulnerable to CVE-2026-103916 (symlink host-read escape) and CVE-2026-136998 (third-party kit API-key exfiltration). Upgrade sbx to >= v0.55.0.",
+            parsed.0,
+            parsed.1,
+            parsed.2,
+            MIN_SAFE_SBX_VERSION.0,
+            MIN_SAFE_SBX_VERSION.1,
+            MIN_SAFE_SBX_VERSION.2
+        )));
+    }
+
+    Ok(parsed)
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ':' || c == '(' || c == ')') {
+        let trimmed = token.trim_start_matches('v').trim_start_matches('V');
+        let core = trimmed.split(['-', '+']).next().unwrap_or("");
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() == 3 {
+            if let (Ok(maj), Ok(min), Ok(pat)) = (
+                parts[0].parse::<u64>(),
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
+            ) {
+                return Some((maj, min, pat));
+            }
+        }
+    }
+    None
+}
+
+/// Auto-select the strongest available Windows isolation backend, failing closed (exit 103)
+/// if none are present (native Windows Job Objects/LPAC lack unprivileged mount namespaces).
+pub fn select_windows_backend(probe: &BackendProbe) -> Result<WindowsBackend> {
+    if probe.wsl2_available {
+        return Ok(WindowsBackend::Wsl2);
+    }
+    if probe.openshell_available && probe.win11_build.unwrap_or(0) >= 26100 {
+        return Ok(WindowsBackend::OpenShellMxc);
+    }
+    if probe.hyperv_or_sandbox_available {
+        return Ok(WindowsBackend::HyperVWindowsSandbox);
+    }
+    if let Some(ref sbx_ver) = probe.docker_sbx_version {
+        check_sbx_version(sbx_ver)?;
+        return Ok(WindowsBackend::DockerSbx);
+    }
+    Err(FaradayError::fail_closed(
+        "no strong Windows isolation backend available (checked WSL2, CNCF OpenShell MXC Win11 24H2 build 26100+, Hyper-V/Windows Sandbox, Docker sbx >= v0.55.0). Refusing to run unsandboxed.",
+    ))
+}
+
+/// Construct per-sandbox secret scoping command args for Docker `sbx`.
+pub fn sbx_secret_set_args(sandbox_name: &str, key: &str) -> Vec<String> {
+    vec![
+        "secret".to_string(),
+        "set".to_string(),
+        "--sandbox".to_string(),
+        sandbox_name.to_string(),
+        key.to_string(),
+    ]
+}
+
+/// Return the Antigravity (`agy`) container override JSON preventing nested unprivileged
+/// user-namespace `operation not permitted` crashes when `agy` runs inside a container/microVM.
+pub fn agy_container_override_json() -> serde_json::Value {
+    serde_json::json!({
+        "enableTerminalSandbox": false,
+        "_faraday_note": "Outer container/microVM enforces kernel containment; disable nested inner terminal sandbox to avoid unprivileged userns EPERM."
+    })
+}
+
+/// Run live `sbx version` check against an executable path (e.g., `sbx` or a test stub).
+pub fn probe_and_verify_sbx(sbx_bin: &str) -> Result<(u64, u64, u64)> {
+    let out = Command::new(sbx_bin).arg("version").output().map_err(|e| {
+        FaradayError::fail_closed(format!("failed to invoke '{sbx_bin} version': {e}"))
+    })?;
+    if !out.status.success() {
+        return Err(FaradayError::fail_closed(format!(
+            "'{sbx_bin} version' exited non-zero: {}",
+            out.status
+        )));
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    check_sbx_version(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbx_cve_version_gate() {
+        let err = check_sbx_version("sbx version v0.54.0").unwrap_err();
+        assert_eq!(err.exit_code(), 103);
+        assert!(err.to_string().contains("CVE-2026-103916"));
+        assert!(err.to_string().contains("CVE-2026-136998"));
+
+        assert!(check_sbx_version("0.54.99").is_err());
+        assert!(check_sbx_version("unknown build").is_err());
+        assert_eq!(check_sbx_version("sbx version v0.55.0").unwrap(), (0, 55, 0));
+        assert_eq!(check_sbx_version("v0.56.2-rc1").unwrap(), (0, 56, 2));
+    }
+
+    #[test]
+    fn windows_backend_selection_and_fail_closed() {
+        let empty = BackendProbe {
+            wsl2_available: false,
+            win11_build: Some(22631),
+            openshell_available: true,
+            hyperv_or_sandbox_available: false,
+            docker_sbx_version: None,
+        };
+        assert_eq!(select_windows_backend(&empty).unwrap_err().exit_code(), 103);
+
+        let mxc = BackendProbe {
+            win11_build: Some(26100),
+            ..empty.clone()
+        };
+        assert_eq!(select_windows_backend(&mxc).unwrap(), WindowsBackend::OpenShellMxc);
+
+        let bad_sbx = BackendProbe {
+            openshell_available: false,
+            docker_sbx_version: Some("v0.54.0".to_string()),
+            ..empty.clone()
+        };
+        assert_eq!(select_windows_backend(&bad_sbx).unwrap_err().exit_code(), 103);
+
+        let good_sbx = BackendProbe {
+            openshell_available: false,
+            docker_sbx_version: Some("v0.55.0".to_string()),
+            ..empty
+        };
+        assert_eq!(select_windows_backend(&good_sbx).unwrap(), WindowsBackend::DockerSbx);
+        assert_eq!(
+            sbx_secret_set_args("dev-sbx", "GITHUB_TOKEN"),
+            vec!["secret", "set", "--sandbox", "dev-sbx", "GITHUB_TOKEN"]
+        );
+        assert_eq!(agy_container_override_json()["enableTerminalSandbox"], false);
+    }
+}
