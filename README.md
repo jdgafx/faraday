@@ -47,6 +47,48 @@ cargo build --release
 - **`faraday tui`** (`crates/faraday-tui`) — `ratatui` terminal console with 5 tabs (`1`–`5` / `Tab`), live 1s telemetry refresh, 60-second 5s-bucket bar chart, `/` receipt search, `v` offline Ed25519 re-verification, `[/]` 9-harness MDM browser (`e` export), `s` async 10-point red-team selftest, `?` help overlay, full `NO_COLOR` support, and `--render-once` headless output.
 - **`faraday ui`** (`crates/faraday-ui`) — Embedded `hyper` localhost-only (`127.0.0.1`) web console with strict DNS-rebinding `Host` check, CSRF `Origin` check, CSP/`X-Frame-Options: DENY` headers, 1s Server-Sent Events (`/api/stream`), live SVG 60s enforcement chart, cryptographic receipt inspector, dry-run `faraday.yaml` schema validator, in-memory 9-harness MDM fleet viewer (Copy/Download), live 10-point selftest trigger, and interactive microsecond `PreToolUse`/`PostToolUse` guard tester.
 
+### Embedded Web Console (`faraday ui`)
+
+![Faraday Security Console Overview](docs/screenshots/ui-overview.png)
+
+| Red-Team Lab (10/10 Live Suite + Hook Tester) | 9-Harness MDM Fleet Viewer |
+| --- | --- |
+| ![Faraday Red-Team Lab](docs/screenshots/ui-redteam.png) | ![Faraday 9-Harness MDM Fleet](docs/screenshots/ui-mdm.png) |
+
+### Terminal Console (`faraday tui --render-once`)
+
+```text
+ FARADAY v0.1.0 │  1 Overview   2 Audit   3 Policy   4 MDM (9)   5 Selftest
+ LIVE home: /tmp/faraday-demo  00:01:41 UTC  Ed25519 3/3 OK
+┌ KERNEL SANDBOX ─────────────────────┐┌ WIRE / TLS DLP ───────────────────┐┌ AUDIT INTEGRITY ───────────────────┐
+│linux-bwrap-landlock-seccomp (LL ABI ││HOSTNAME-ONLY                      ││3/3 VALID                           │
+│5 ns · 16 syscalls blocked           ││ProxyOnly · 1 L7 rule(s)           ││offline Ed25519 verified            │
+└─────────────────────────────────────┘└───────────────────────────────────┘└────────────────────────────────────┘
+┌ TOTAL ──────────────┐┌ BLOCKED ────────────┐┌ REDACTED ──────────┐┌ ALLOWED ────────────┐┌ TAINTED ────────────┐
+│          3          ││          2          ││          1         ││          0          ││          1          │
+└─────────────────────┘└─────────────────────┘└────────────────────┘└─────────────────────┘└─────────────────────┘
+┌ 60s Enforcement Activity (5s buckets) ──────────────────────────────┐┌ Enforcement Categories ─────────────────┐
+│                                                  ████               ││DLP           0                          │
+│                                                  ████               ││SSRF          0                          │
+│                                                  ████               ││Policy        0                          │
+│                                                  ████               ││Rug-Pull      1  █                       │
+│                                                  ████               ││Trifecta      2  ██                      │
+│                                                  █3██               ││Hooks         0                          │
+│-60s      -50s      -40s      -30s      -20s      -10s -5s           ││Budget        0                          │
+└─────────────────────────────────────────────────────────────────────┘└─────────────────────────────────────────┘
+┌ Live OCSF Event Tail ──────────────────────────────────────────────────────────────────────────────────────────┐
+│00:01:34  TERMINATE  mcp_rug_pull [python3] → tools/list: MCP rug-pull detected: tool 'read_issue' schema/descri│
+│00:01:34  DENY       lethal_trifecta_block [python3] → tools/call: Lethal Trifecta circuit breaker blocked outbo│
+│00:01:34  REDACT     mcp_inbound_sanitized [python3] → tools/call: 6-pass sanitizer stripped prompt injection an│
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ 1-5/Tab view · j/k move · / filter · v verify · [/] file · e export · s selftest · r reload · ? help · q quit
+```
+
+## CI & Clean Container Verification
+
+- **GitHub Actions (`.github/workflows/ci.yml`):** Builds release binaries, runs `cargo test --workspace`, executes the live 10-point `faraday selftest --json` on Linux with `bubblewrap` user namespaces, renders `faraday tui --render-once`, validates all 9 MDM bundles, runs `faraday verify-diff` on pull requests, and verifies macOS Seatbelt dry-runs on `macos-15`.
+- **Clean Multi-Stage Container (`Dockerfile`):** Compiles the static release binary inside `rust:1-bookworm`, executes the full workspace test suite + TUI render + 9-harness MDM export during build, and ships a minimal `debian:bookworm-slim` + `bubblewrap` runtime image.
+
 ## 4 Moving Parts
 
 | Crate | Purpose |

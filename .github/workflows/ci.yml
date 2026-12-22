@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (build, unit tests, 10-pt live selftest, TUI & MDM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install bubblewrap & enable unprivileged userns on Ubuntu runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap python3
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Run 10-point live red-team selftest
+        run: ./target/release/faraday selftest --json
+
+      - name: Smoke-test TUI headless render & 9-harness MDM export
+        run: |
+          ./target/release/faraday tui --render-once --tab overview --width 120 --height 32 --no-color
+          ./target/release/faraday mdm export --out /tmp/faraday-mdm-ci
+
+      - name: Anti-reward-hacking diff gate (PRs)
+        if: github.event_name == 'pull_request'
+        run: ./target/release/faraday verify-diff --base "origin/${{ github.base_ref }}"
+
+  macos:
+    name: macOS (Seatbelt generator & workspace tests)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Verify Seatbelt deny-last dry-run profile
+        run: cargo run --bin faraday -- run --dry-run -v -- true | grep -q "(deny lsopen)"

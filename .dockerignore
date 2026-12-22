@@ -1,0 +1,7 @@
+/target
+/.git
+/docs/screenshots
+*.pem
+*.key
+.faraday-tmp
+.DS_Store
