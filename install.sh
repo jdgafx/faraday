@@ -301,7 +301,7 @@ main() {
   "$faraday_bin" setup --detect-only || true
 
   if [ "$NO_SETUP" -eq 0 ] && [ "$AUTO_YES" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    printf '\n[faraday] Run interactive guided setup (`faraday setup`) in %s now? [Y/n] ' "$(pwd)" >/dev/tty
+    printf '\n[faraday] Run interactive guided setup (faraday setup) in %s now? [Y/n] ' "$(pwd)" >/dev/tty
     ans=""
     if IFS= read -r ans </dev/tty; then
       case "$ans" in
