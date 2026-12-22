@@ -44,7 +44,7 @@ hyper = { version = "1.5", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 libc = "0.2"
 rand = "0.8"
-ratatui = "0.29"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28", "underline-color"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
