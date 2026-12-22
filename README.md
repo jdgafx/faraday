@@ -18,9 +18,9 @@ flowchart LR
     C["faraday verify-diff / pkg / approve<br/>Anti-Reward-Hacking + 7d Cooldown + /dev/tty"] -.-> L
 ```
 
-## One-Command Install (Auto-Installs Runtime Deps)
+## One-Command Install (Auto-Installs Runtime Deps + Detects Agents)
 
-**Linux / macOS / WSL2** (downloads static release binary, verifies `SHA256SUMS.txt`, installs `bubblewrap` on Linux + scoped `/etc/apparmor.d/faraday-bwrap` on Ubuntu 24.04+, and runs `faraday doctor` + `faraday selftest`):
+**Linux / macOS / WSL2** (downloads static release binary, verifies `SHA256SUMS.txt`, installs `bubblewrap` on Linux + scoped `/etc/apparmor.d/faraday-bwrap` on Ubuntu 24.04+ without touching global sysctls, runs `faraday doctor` + 12-point `faraday selftest`, scans installed coding agents, and offers interactive `faraday setup`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jdgafx/faraday/main/install.sh | sh
@@ -35,17 +35,20 @@ irm https://raw.githubusercontent.com/jdgafx/faraday/main/install.ps1 | iex
 ## Quickstart
 
 ```bash
-# 1. Check host readiness (kernel LSMs, toolchains, agents, quickstart commands)
-faraday doctor
+# 1. Guided interactive setup — auto-detects installed coding agents (claude, codex, gemini, agy,
+#    cursor, copilot, opencode, omp, cline, goose, aider), generates a merged faraday.yaml, and
+#    walks through optional OAuth login, project hooks, TLS body-DLP CA, shims, and 12-pt selftest
+faraday setup
+
+#    (Or non-interactive / read-only detection)
+faraday setup --detect-only
+faraday setup --yes
 
 # 2. (Optional, for OAuth/subscription agents like Claude Max, ChatGPT Codex, or agy)
 #    Authenticate once into an isolated $FARADAY_HOME/homes/<agent> overlay (never touches ~/.ssh or ~/.aws)
 faraday login claude
 
-# 3. Generate a starter policy tailored to your coding agent (claude|codex|gemini|agy|cursor|generic)
-faraday init --preset claude
-
-# 4. Run any AI coding agent inside the Faraday cage (auto-detects preset, toolchains,
+# 3. Run any AI coding agent inside the Faraday cage (auto-detects preset, toolchains,
 #    persistent $HOME overlay, phantom-vaulted API keys, and ephemeral RAM Root CA)
 faraday run -- claude
 

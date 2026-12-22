@@ -1,4 +1,5 @@
 mod selftest;
+mod setup;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use faraday_ci::{
@@ -96,6 +97,45 @@ enum Commands {
     Doctor {
         #[arg(long)]
         home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Guided interactive onboarding wizard: auto-detects installed coding agents, writes a tailored `faraday.yaml`, and walks through optional OAuth login, hooks, TLS CA, shims, and selftest.
+    Setup {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Override auto-detected presets with a single preset (`claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Accept safe defaults without prompting.
+        #[arg(short, long)]
+        yes: bool,
+        /// Disable interactive prompts (auto-enabled when stdin is not a TTY).
+        #[arg(long)]
+        non_interactive: bool,
+        /// Read-only scan: print detected coding agents and quickstart commands without writing any files.
+        #[arg(long)]
+        detect_only: bool,
+        /// Overwrite an existing `faraday.yaml`.
+        #[arg(long)]
+        force: bool,
+        /// Install project-local pre/post-tool hooks for detected hook-capable agents (`claude`, `cursor`, `agy`, `omp`).
+        #[arg(long)]
+        install_hooks: bool,
+        /// Generate transparent PATH shims inside `$FARADAY_HOME/shims`.
+        #[arg(long)]
+        install_shims: bool,
+        /// Initialize local Root CA (`faraday tls init`) for HTTPS body DLP inspection.
+        #[arg(long)]
+        init_tls: bool,
+        /// Skip the final 12-point live red-team selftest.
+        #[arg(long)]
+        skip_selftest: bool,
+        /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
     },
@@ -641,6 +681,41 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let faraday_home = resolve_faraday_home(home.as_deref())?;
             run_doctor(&faraday_home, json)
         }
+        Commands::Setup {
+            home,
+            workspace,
+            out,
+            preset,
+            yes,
+            non_interactive,
+            detect_only,
+            force,
+            install_hooks,
+            install_shims,
+            init_tls,
+            skip_selftest,
+            json,
+        } => {
+            let faraday_home = resolve_faraday_home(home.as_deref())?;
+            setup::run_setup(
+                setup::SetupOptions {
+                    faraday_home,
+                    workspace,
+                    out,
+                    preset_override: preset,
+                    yes,
+                    non_interactive,
+                    detect_only,
+                    force,
+                    install_hooks,
+                    install_shims,
+                    init_tls,
+                    skip_selftest,
+                    json,
+                },
+                run_doctor,
+            )
+        }
         Commands::Init { preset, out, force } => {
             let p = AgentPreset::parse(&preset).ok_or_else(|| {
                 FaradayError::fail_closed(format!(
@@ -678,65 +753,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 ))
             })?;
             let faraday_home = resolve_faraday_home(home.as_deref())?;
-            let overlay = faraday_home.join("homes").join(preset.as_str());
-            fs::create_dir_all(&overlay)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&overlay, fs::Permissions::from_mode(0o700));
-            }
-            let login_cmd: Vec<String> = if !cmd.is_empty() {
-                cmd
-            } else {
-                match preset {
-                    AgentPreset::Claude => vec!["claude".into(), "auth".into(), "login".into()],
-                    AgentPreset::Codex => vec!["codex".into(), "login".into()],
-                    AgentPreset::Agy => vec!["agy".into(), "login".into()],
-                    AgentPreset::Gemini => vec!["gemini".into()],
-                    AgentPreset::Copilot => vec!["gh".into(), "auth".into(), "login".into()],
-                    AgentPreset::Cursor => vec!["cursor".into(), "agent".into(), "login".into()],
-                    AgentPreset::OpenCode => vec!["opencode".into(), "auth".into(), "login".into()],
-                    AgentPreset::Omp => vec!["omp".into(), "login".into()],
-                    AgentPreset::Generic => {
-                        return Err(FaradayError::fail_closed(
-                            "pass a custom login command for `generic`, e.g. `faraday login generic -- my-agent login`",
-                        ));
-                    }
-                }
-            };
-            eprintln!(
-                "[faraday] Running host OAuth login into isolated overlay: {}",
-                overlay.display()
-            );
-            eprintln!(
-                "[faraday] Real host ~/.ssh, ~/.aws, and ~/.config/gcloud are NOT exposed; localhost OAuth callbacks work normally."
-            );
-            let mut c = Command::new(&login_cmd[0]);
-            c.args(&login_cmd[1..]);
-            c.env("HOME", &overlay);
-            c.env("XDG_CONFIG_HOME", overlay.join(".config"));
-            c.env("XDG_DATA_HOME", overlay.join(".local/share"));
-            c.env("XDG_CACHE_HOME", overlay.join(".cache"));
-            c.env("XDG_STATE_HOME", overlay.join(".local/state"));
-            for sock in ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DOCKER_HOST"] {
-                c.env_remove(sock);
-            }
-            let status = c.status().map_err(|e| {
-                FaradayError::fail_closed(format!(
-                    "failed to launch login command '{}': {e}",
-                    login_cmd.join(" ")
-                ))
-            })?;
-            let rc = status.code().unwrap_or(EXIT_FAIL_CLOSED);
-            if rc == 0 {
-                eprintln!(
-                    "[faraday] Saved '{}' auth state in {}. Run `faraday run -- {}` to launch caged.",
-                    preset.as_str(),
-                    overlay.display(),
-                    preset.as_str()
-                );
-            }
-            Ok(rc)
+            run_login_flow(preset, &faraday_home, cmd)
         }
         Commands::Shim { action } => match action {
             ShimCmd::Enable { all: _, home } => {
@@ -1177,6 +1194,72 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
         }
     }
+}
+
+pub(crate) fn run_login_flow(
+    preset: AgentPreset,
+    faraday_home: &Path,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    let overlay = faraday_home.join("homes").join(preset.as_str());
+    fs::create_dir_all(&overlay)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&overlay, fs::Permissions::from_mode(0o700));
+    }
+    let login_cmd: Vec<String> = if !cmd.is_empty() {
+        cmd
+    } else {
+        match preset {
+            AgentPreset::Claude => vec!["claude".into(), "auth".into(), "login".into()],
+            AgentPreset::Codex => vec!["codex".into(), "login".into()],
+            AgentPreset::Agy => vec!["agy".into(), "login".into()],
+            AgentPreset::Gemini => vec!["gemini".into()],
+            AgentPreset::Copilot => vec!["gh".into(), "auth".into(), "login".into()],
+            AgentPreset::Cursor => vec!["cursor".into(), "agent".into(), "login".into()],
+            AgentPreset::OpenCode => vec!["opencode".into(), "auth".into(), "login".into()],
+            AgentPreset::Omp => vec!["omp".into(), "login".into()],
+            AgentPreset::Generic => {
+                return Err(FaradayError::fail_closed(
+                    "pass a custom login command for `generic`, e.g. `faraday login generic -- my-agent login`",
+                ));
+            }
+        }
+    };
+    eprintln!(
+        "[faraday] Running host OAuth login into isolated overlay: {}",
+        overlay.display()
+    );
+    eprintln!(
+        "[faraday] Real host ~/.ssh, ~/.aws, and ~/.config/gcloud are NOT exposed; localhost OAuth callbacks work normally."
+    );
+    let mut c = Command::new(&login_cmd[0]);
+    c.args(&login_cmd[1..]);
+    c.env("HOME", &overlay);
+    c.env("XDG_CONFIG_HOME", overlay.join(".config"));
+    c.env("XDG_DATA_HOME", overlay.join(".local/share"));
+    c.env("XDG_CACHE_HOME", overlay.join(".cache"));
+    c.env("XDG_STATE_HOME", overlay.join(".local/state"));
+    for sock in ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DOCKER_HOST"] {
+        c.env_remove(sock);
+    }
+    let status = c.status().map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to launch login command '{}': {e}",
+            login_cmd.join(" ")
+        ))
+    })?;
+    let rc = status.code().unwrap_or(EXIT_FAIL_CLOSED);
+    if rc == 0 {
+        eprintln!(
+            "[faraday] Saved '{}' auth state in {}. Run `faraday run -- {}` to launch caged.",
+            preset.as_str(),
+            overlay.display(),
+            preset.as_str()
+        );
+    }
+    Ok(rc)
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {

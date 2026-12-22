@@ -12,6 +12,7 @@ AUTO_YES=0
 SKIP_DEPS=0
 SKIP_SELFTEST=0
 FROM_SOURCE=0
+NO_SETUP="${FARADAY_NO_SETUP:-0}"
 
 usage() {
   cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --yes, -y           Non-interactive: install OS deps without prompting
   --skip-deps         Skip bubblewrap / AppArmor dependency installation
   --skip-selftest     Skip post-install `faraday doctor` + `faraday selftest`
+  --no-setup          Skip interactive `faraday setup` prompt after install
   --from-source       Build from source with cargo if release binary unavailable
   -h, --help          Show this help
 EOF
@@ -43,6 +45,7 @@ while [ "$#" -gt 0 ]; do
     --yes|-y) AUTO_YES=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
     --skip-selftest) SKIP_SELFTEST=1 ;;
+    --no-setup) NO_SETUP=1 ;;
     --from-source) FROM_SOURCE=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "[faraday] Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -163,15 +166,12 @@ EOF
               fi
             fi
 
-            # Re-verify live bwrap --unshare-net; if Ubuntu 24.04 kernel still blocks RTM_NEWADDR
-            # inside unprivileged userns (LP#2069526), apply persistent sysctl fallback.
+            # Re-verify live bwrap --unshare-net; NEVER disable host-wide AppArmor userns sysctl automatically.
             if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
-              log "AppArmor still blocks bwrap loopback RTM_NEWADDR — applying /etc/sysctl.d/99-faraday-userns.conf fallback (auto_yes=${AUTO_YES})..."
-              tmp_sys="$(mktemp)"
-              printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' >"$tmp_sys"
-              run_root install -m 0644 "$tmp_sys" /etc/sysctl.d/99-faraday-userns.conf
-              rm -f "$tmp_sys"
-              run_root sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+              warn "Scoped AppArmor profile did not unblock 'bwrap --unshare-net' on this kernel (Ubuntu LP#2069526)."
+              warn "Faraday will NOT weaken host-wide sysctl settings automatically."
+              warn "Inspect '/etc/apparmor.d/bwrap' or '/etc/apparmor.d/faraday-bwrap' and reload via 'sudo apparmor_parser -r <profile>',"
+              warn "or explicitly opt in on a dedicated dev box with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
             fi
           else
             warn "bwrap --unshare-net blocked by AppArmor and sudo unavailable; run with sudo or configure AppArmor for bwrap"
@@ -297,7 +297,25 @@ main() {
     fi
   fi
 
-  log "Done! Quickstart: faraday init --preset claude && faraday run -- claude"
+  log "Scanning for installed AI coding agents..."
+  "$faraday_bin" setup --detect-only || true
+
+  if [ "$NO_SETUP" -eq 0 ] && [ "$AUTO_YES" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf '\n[faraday] Run interactive guided setup (`faraday setup`) in %s now? [Y/n] ' "$(pwd)" >/dev/tty
+    ans=""
+    if IFS= read -r ans </dev/tty; then
+      case "$ans" in
+        ""|y|Y|yes|YES)
+          "$faraday_bin" setup --skip-selftest </dev/tty || true
+          ;;
+        *)
+          log "Skipped interactive setup. Run 'faraday setup' inside any project directory whenever ready."
+          ;;
+      esac
+    fi
+  else
+    log "Done! Run 'faraday setup' inside your project directory to auto-configure detected agents, or 'faraday run -- <agent>'."
+  fi
 }
 
 main

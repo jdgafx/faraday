@@ -13,13 +13,70 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type HmacSha256 = Hmac<Sha256>;
+
+const MAX_CONCURRENT_CONNS: usize = 256;
+const MAX_PREAMBLE_BYTES: usize = 4 * 1024;
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_TOTAL_HEADER_BYTES: usize = 128 * 1024;
+const MAX_HEADER_COUNT: usize = 256;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LineReadError {
+    TooLong,
+    Timeout,
+    Io,
+}
+
+/// Read a single `\n`-terminated line without ever buffering more than `max_bytes` in memory.
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<Option<String>, LineReadError> {
+    let mut out = Vec::new();
+    let fut = async {
+        loop {
+            let buf = reader.fill_buf().await.map_err(|_| LineReadError::Io)?;
+            if buf.is_empty() {
+                return if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+                };
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if out.len().saturating_add(take) > max_bytes {
+                    return Err(LineReadError::TooLong);
+                }
+                out.extend_from_slice(&buf[..take]);
+                reader.consume(take);
+                return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+            }
+            let avail = buf.len();
+            if out.len().saturating_add(avail) > max_bytes {
+                return Err(LineReadError::TooLong);
+            }
+            out.extend_from_slice(buf);
+            reader.consume(avail);
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| LineReadError::Timeout)?
+}
 
 #[derive(Clone)]
 pub struct WireState {
@@ -140,12 +197,24 @@ pub async fn serve_uds(sock_path: PathBuf, state: Arc<WireState>) -> Result<toki
         )?;
     }
 
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                        let _ = write_http_error(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "proxy concurrent connection limit exceeded (fail-closed)",
+                        )
+                        .await;
+                        continue;
+                    };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_uds_client(stream, st).await;
                     });
                 }
@@ -168,12 +237,24 @@ pub async fn serve_tcp(
         .local_addr()
         .map_err(|e| FaradayError::fail_closed(format!("failed to get wire addr: {e}")))?;
 
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, peer)) => {
+                Ok((mut stream, peer)) => {
+                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                        let _ = write_http_error(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "proxy concurrent connection limit exceeded (fail-closed)",
+                        )
+                        .await;
+                        continue;
+                    };
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         match identify_tcp_peer_tool(peer.port()) {
                             Some(tool) => {
                                 let _ = handle_http_stream(stream, tool, st).await;
@@ -278,11 +359,21 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncRw for
 #[cfg(unix)]
 async fn handle_uds_client(stream: tokio::net::UnixStream, state: Arc<WireState>) -> std::io::Result<()> {
     let mut reader = BufReader::new(Box::new(stream) as Box<dyn AsyncRw>);
-    let mut preamble = String::new();
-    let n = reader.read_line(&mut preamble).await?;
-    if n == 0 {
-        return Ok(());
-    }
+    let preamble = match read_line_bounded(&mut reader, MAX_PREAMBLE_BYTES, HEADER_READ_TIMEOUT).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(LineReadError::TooLong) => {
+            let mut writer = reader.into_inner();
+            let _ = write_http_error(&mut writer, 403, "Forbidden", "oversized UDS preamble rejected").await;
+            return Ok(());
+        }
+        Err(LineReadError::Timeout) => {
+            let mut writer = reader.into_inner();
+            let _ = write_http_error(&mut writer, 408, "Request Timeout", "timed out waiting for UDS preamble").await;
+            return Ok(());
+        }
+        Err(LineReadError::Io) => return Ok(()),
+    };
     let (tool, _pid) = match state.verify_peer_preamble(&preamble) {
         Ok(p) => p,
         Err(reason) => {
@@ -309,10 +400,19 @@ async fn handle_buffered_http(
     pre_validated_addr: Option<SocketAddr>,
     skip_budget_charge: bool,
 ) -> std::io::Result<()> {
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
+    let req_line = match read_line_bounded(&mut reader, MAX_REQUEST_LINE_BYTES, HEADER_READ_TIMEOUT).await {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(()),
+        Err(LineReadError::TooLong) => {
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 414, "URI Too Long", "HTTP request line exceeds 16 KiB limit").await;
+        }
+        Err(LineReadError::Timeout) => {
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 408, "Request Timeout", "timed out reading HTTP request line").await;
+        }
+        Err(LineReadError::Io) => return Ok(()),
+    };
     let req_parts: Vec<&str> = req_line.trim().split_whitespace().collect();
     if req_parts.len() < 3 {
         let mut inner = reader.into_inner();
@@ -321,17 +421,62 @@ async fn handle_buffered_http(
     let method = req_parts[0].to_string();
     let target = req_parts[1].to_string();
 
-    // Read headers (strict anti-smuggling: reject duplicate Content-Length & TE+CL combinations)
+    // Read headers (strict anti-smuggling + bounded line/aggregate/count limits)
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: usize = 0;
     let mut saw_content_length = false;
     let mut is_chunked = false;
     let mut host_header = String::new();
+    let mut total_header_bytes: usize = 0;
     let max_body = state.policy.network.max_body_bytes.max(64 * 1024);
+    let header_deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
-            break;
+        let remaining = header_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let mut inner = reader.into_inner();
+            return write_http_error(
+                &mut inner,
+                408,
+                "Request Timeout",
+                "timed out reading HTTP headers",
+            )
+            .await;
+        }
+        let line = match read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES, remaining).await {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(LineReadError::TooLong) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    431,
+                    "Request Header Fields Too Large",
+                    "HTTP header line exceeds 16 KiB limit",
+                )
+                .await;
+            }
+            Err(LineReadError::Timeout) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    408,
+                    "Request Timeout",
+                    "timed out reading HTTP headers",
+                )
+                .await;
+            }
+            Err(LineReadError::Io) => return Ok(()),
+        };
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES || headers.len() >= MAX_HEADER_COUNT {
+            let mut inner = reader.into_inner();
+            return write_http_error(
+                &mut inner,
+                431,
+                "Request Header Fields Too Large",
+                "aggregate HTTP headers exceed limit (128 KiB / 256 headers)",
+            )
+            .await;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -418,9 +563,9 @@ async fn handle_buffered_http(
     }
 
     let mut body = if is_chunked {
-        match read_chunked_body(&mut reader, max_body).await {
-            Ok(b) => b,
-            Err(ChunkReadError::TooLarge) => {
+        match tokio::time::timeout(BODY_READ_TIMEOUT, read_chunked_body(&mut reader, max_body)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(ChunkReadError::TooLarge)) => {
                 let mut inner = reader.into_inner();
                 return write_http_error(
                     &mut inner,
@@ -430,16 +575,38 @@ async fn handle_buffered_http(
                 )
                 .await;
             }
-            Err(ChunkReadError::Malformed(msg)) => {
+            Ok(Err(ChunkReadError::Malformed(msg))) => {
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 400, "Bad Request", &msg).await;
             }
-            Err(ChunkReadError::Io(e)) => return Err(e),
+            Ok(Err(ChunkReadError::Io(e))) => return Err(e),
+            Err(_) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    408,
+                    "Request Timeout",
+                    "timed out reading chunked HTTP request body",
+                )
+                .await;
+            }
         }
     } else if content_length > 0 {
         let mut buf = vec![0u8; content_length];
-        reader.read_exact(&mut buf).await?;
-        buf
+        match tokio::time::timeout(BODY_READ_TIMEOUT, reader.read_exact(&mut buf)).await {
+            Ok(Ok(_)) => buf,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    408,
+                    "Request Timeout",
+                    "timed out reading HTTP request body",
+                )
+                .await;
+            }
+        }
     } else {
         Vec::new()
     };
@@ -785,11 +952,21 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
 ) -> std::result::Result<Vec<u8>, ChunkReadError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await.map_err(ChunkReadError::Io)?;
-        if n == 0 {
-            return Err(ChunkReadError::Malformed("unexpected EOF in chunked body".to_string()));
-        }
+        let size_line = match read_line_bounded(reader, 1024, HEADER_READ_TIMEOUT).await {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return Err(ChunkReadError::Malformed(
+                    "unexpected EOF in chunked body".to_string(),
+                ))
+            }
+            Err(LineReadError::TooLong) => return Err(ChunkReadError::TooLarge),
+            Err(LineReadError::Timeout) => {
+                return Err(ChunkReadError::Malformed("timed out reading chunk size".to_string()))
+            }
+            Err(LineReadError::Io) => {
+                return Err(ChunkReadError::Io(std::io::Error::other("chunk read io error")))
+            }
+        };
         let hex_part = size_line
             .trim()
             .split(';')
@@ -799,12 +976,18 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| ChunkReadError::Malformed(format!("invalid chunk size '{hex_part}'")))?;
         if chunk_len == 0 {
-            // Drain optional trailers until blank line
-            loop {
-                let mut t = String::new();
-                let tn = reader.read_line(&mut t).await.map_err(ChunkReadError::Io)?;
-                if tn == 0 || t.trim().is_empty() {
-                    break;
+            // Drain optional trailers until blank line (bounded line length + count)
+            for _ in 0..64 {
+                match read_line_bounded(reader, MAX_HEADER_LINE_BYTES, HEADER_READ_TIMEOUT).await {
+                    Ok(Some(t)) if !t.trim().is_empty() => continue,
+                    Ok(_) => break,
+                    Err(LineReadError::TooLong) => return Err(ChunkReadError::TooLarge),
+                    Err(LineReadError::Timeout) => {
+                        return Err(ChunkReadError::Malformed("timed out reading chunk trailers".to_string()))
+                    }
+                    Err(LineReadError::Io) => {
+                        return Err(ChunkReadError::Io(std::io::Error::other("trailer io error")))
+                    }
                 }
             }
             break;
@@ -1310,5 +1493,78 @@ mod tests {
         let pem = std::fs::read(&ca.cert_path).unwrap();
         let cfg = build_upstream_tls_config(Some(&pem)).unwrap();
         assert!(Arc::strong_count(&cfg) == 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_request_line_and_headers_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(WireState {
+            session_id: "bounds-test".to_string(),
+            policy: Policy::default(),
+            vault: PhantomVault::new(),
+            signing_key: SigningKey::generate(&mut rand::thread_rng()),
+            receipt_log: dir.path().join("r.jsonl"),
+            ocsf_log: dir.path().join("o.jsonl"),
+            bridge_hmac_key: vec![7u8; 32],
+            ca_paths: None,
+            ephemeral_ca: None,
+            extra_upstream_ca_pem: None,
+            allow_hostname_only_connect: false,
+            cost_per_request_usd: 0.0,
+            allow_unattributed_tcp: true,
+            dns_override: None,
+            spent_usd: Arc::new(Mutex::new(0.0)),
+            tainted: Arc::new(Mutex::new(false)),
+            dns_lookups: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        // 1. Oversized request line (>16 KiB without newline) -> 414 URI Too Long
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let st = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(server) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        let huge_line = format!("GET /{} HTTP/1.1\r\n", "a".repeat(MAX_REQUEST_LINE_BYTES + 1024));
+        let _ = client.write_all(huge_line.as_bytes()).await;
+        let _ = client.shutdown().await;
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp).await;
+        let _ = task.await;
+        assert!(resp.starts_with("HTTP/1.1 414"), "expected 414, got '{resp}'");
+
+        // 2. Oversized header line (>16 KiB) -> 431 Request Header Fields Too Large
+        let (mut client2, server2) = tokio::io::duplex(64 * 1024);
+        let st2 = Arc::clone(&state);
+        let task2 = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(server2) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st2,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        let huge_hdr = format!(
+            "GET http://api.github.com/ HTTP/1.1\r\nX-Flood: {}\r\n\r\n",
+            "b".repeat(MAX_HEADER_LINE_BYTES + 1024)
+        );
+        let _ = client2.write_all(huge_hdr.as_bytes()).await;
+        let _ = client2.shutdown().await;
+        let mut resp2 = String::new();
+        let _ = client2.read_to_string(&mut resp2).await;
+        let _ = task2.await;
+        assert!(resp2.starts_with("HTTP/1.1 431"), "expected 431, got '{resp2}'");
     }
 }
