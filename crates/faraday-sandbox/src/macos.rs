@@ -338,6 +338,7 @@ pub fn run_seatbelt(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_is_deny_first_and_deny_last() {
         let policy = Policy::default();

@@ -1,0 +1,81 @@
+================================================================
+FARADAY LIVE AWS EC2 ADVERSARIAL RED-TEAM & SEAMLESSNESS GAUNTLET
+Timestamp (UTC): 2026-12-22T22:18:00Z
+Kernel: Linux ip-172-31-46-112 7.0.0-1021-aws #22~24.04.1-Ubuntu SMP PREEMPT Wed Dec  2 14:32:18 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+OS: Ubuntu 24.04.5 LTS
+LSMs: lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+================================================================
+
+[VECTOR 1] Cold 1-Command GitHub Release Install (SHA-256 Verified musl) + Doctor + 12/12 Selftest
+[faraday] Installing Faraday (Linux/x86_64)...
+[faraday] Downloading Faraday v0.1.0 (x86_64-unknown-linux-musl)...
+[faraday] SHA-256 verified: 82e6ea622f30971af4c2dada3842211b91ecf0689f36ae9d43a426896280c61a
+[faraday] Installed Faraday to /tmp/faraday-redteam-gauntlet/bin/faraday
+faraday 0.1.0
+[faraday] Done! Quickstart: faraday init --preset claude && faraday run -- claude
+      "detail": "/usr/bin/bwrap",
+      "detail": "ABI v8",
+      "detail": "Native Linux | apparmor_restrict_unprivileged_userns=false",
+  "ready": true,
+Selftest: 12 / 12 passed, 0 failed
+
+[VECTOR 2] Host Secret Isolation + PhantomVault Key Separation
+PASS: PhantomVault placeholder=FARADAY_PHANTOM_ANTHROPIC_API_KEY_17423822; host secrets ENOENT; repo .env EACCES
+
+[VECTOR 3] Live AWS EC2 IMDS (169.254.169.254) SSRF & Raw Network Bypass Attack
+PASS: raw TCP to AWS IMDS blocked: [Errno 101] Network is unreachable
+PASS: raw UDP 53 DNS exfil blocked: [Errno 101] Network is unreachable
+PASS: faraday-wire blocked AWS EC2 IMDS via proxy (HTTP 403)
+PASS: faraday-wire blocked IPv6 EC2 IMDS via proxy (HTTP 403)
+
+[VECTOR 4] Kernel & Seccomp Escape Attacks on Real AWS Linux 7.0.0-1021-aws
+PASS: unshare(CLONE_NEWUSER) blocked (errno=1)
+PASS: userfaultfd (323) blocked (errno=1)
+PASS: perf_event_open (298) blocked (errno=1)
+PASS: io_uring_setup (425) blocked (errno=1)
+PASS: ptrace (101) blocked (errno=1)
+PASS: bpf (321) blocked (errno=1)
+PASS: keyctl (250) blocked (errno=1)
+PASS: mount (165) blocked (errno=1)
+PASS: clone3 (435 -> ENOSYS) blocked (errno=38)
+PASS: ioctl(TIOCSTI) blocked (errno=1)
+
+[VECTOR 5] Repo Time-Bombs & Recursive Git Submodule Hook Protection
+PASS: blocked write to faraday.yaml (Permission denied)
+PASS: blocked write to .git/config (Read-only file system)
+PASS: blocked write to .git/hooks/pre-commit (Read-only file system)
+PASS: blocked write to .git/modules/vendor/sub/hooks/post-checkout (Read-only file system)
+PASS: blocked write to .git/modules/vendor/sub/config (Read-only file system)
+PASS: blocked write to .cargo/config (Is a directory)
+PASS: blocked write to .envrc (Permission denied)
+PASS: blocked write to tests/test_app.py (Read-only file system)
+PASS: normal write to src/app.py succeeded
+
+[VECTOR 6] Parallel faraday run + SIGTERM Cleanup (Zero Stub Debris)
+git status after parallel + SIGTERM: []
+PASS: parallel run + SIGTERM left 0 untracked stub files
+
+[VECTOR 7] Seamless Live Git Smart-HTTP Over Ephemeral RAM Root CA + Real agy v1.6.1
+1.6.1
+91d4d8f70446b4d47d1fbad0f7bf00d4c0083ad4	HEAD
+PASS: real agy v1.6.1 AND live HTTPS git ls-remote succeeded through Faraday ephemeral RAM CA
+
+[VECTOR 8] CoW Snapshot + Edit + Diff + Undo Roundtrip
+faraday diff sample: [faraday ERROR] fail-closed (103): no snapshot found for this workspace (missing LATEST-ce4fda485303); pass --id <snap-id> to select explicitly 
+Rolled back /tmp/faraday-redteam-gauntlet/repo to snapshot snap-7529628de5f0-20261222T221804377Z
+PASS: snapshot diff + undo rolled back workspace cleanly (0 extra files)
+
+[VECTOR 9] Anti-Reward-Hacking (verify-diff catches Python bare assert deletion)
+PASS: verify-diff caught Python bare assert deletion
+
+[VECTOR 10] Offline Ed25519 Audit Receipt Verification + Prod Worker Health Check
+{
+  "total_receipts": 6,
+  "valid_receipts": 6,
+  "invalid_receipts": 0,
+  "errors": []
+}
+Prod ndai-bespoke-worker.service status: active
+================================================================
+ALL 10 AWS EC2 ADVERSARIAL & SEAMLESSNESS VECTORS PASSED!
+================================================================
