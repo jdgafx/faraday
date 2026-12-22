@@ -94,36 +94,63 @@ fn validate_ipv6(ip: Ipv6Addr) -> Result<(), String> {
     Ok(())
 }
 
-/// DNS-rebinding-safe resolver: checks metadata hostnames, rejects literal private/metadata IPs,
-/// resolves DNS **once**, validates EVERY returned IP, and returns validated `SocketAddr`s
-/// so callers connect directly to the checked IP without a second TOCTOU DNS lookup.
+/// Always-blocked cloud metadata IP check (NEVER bypassed even when `allow_private` is enabled).
+pub fn validate_never_metadata_ip(ip: IpAddr) -> Result<(), String> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            if oct[0] == 169 && oct[1] == 254 && oct[2] == 169 && oct[3] == 254 {
+                return Err("SSRF blocked: cloud metadata endpoint 169.254.169.254".to_string());
+            }
+            if v4.is_link_local() {
+                return Err(format!("SSRF blocked: link-local IP {v4}"));
+            }
+            Ok(())
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return validate_never_metadata_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            if seg[0] == 0xfd00 && seg[1] == 0x0ec2 {
+                return Err(format!("SSRF blocked: cloud metadata IPv6 {v6}"));
+            }
+            if (seg[0] & 0xffc0) == 0xfe80 {
+                return Err(format!("SSRF blocked: IPv6 link-local {v6}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// DNS-rebinding-safe resolver: checks metadata hostnames, rejects literal private/metadata IPs
+/// (unless explicitly allowlisted via `allow_private` for local Ollama/Postgres/GHES),
+/// resolves DNS **once**, validates EVERY returned IP, and prefers IPv4 first (WSL2 resilience).
 pub fn resolve_and_validate(
     host: &str,
     port: u16,
     override_dns: Option<&HashMap<String, Vec<IpAddr>>>,
 ) -> Result<Vec<SocketAddr>, String> {
-    let host_lc = host
-        .trim()
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host_lc.is_empty() {
-        return Err("empty destination host".to_string());
-    }
-    if host_lc == "localhost" || host_lc.ends_with(".localhost") {
-        return Err(format!("SSRF blocked: localhost hostname '{host}'"));
-    }
-    if BLOCKED_METADATA_HOSTS.contains(&host_lc.as_str()) {
-        return Err(format!("SSRF blocked: cloud metadata hostname '{host}'"));
-    }
+    resolve_and_validate_with_options(host, port, override_dns, false)
+}
 
-    // Literal IP check
+pub fn resolve_and_validate_with_options(
+    host: &str,
+    port: u16,
+    override_dns: Option<&HashMap<String, Vec<IpAddr>>>,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let host_lc = normalize_host_for_ssrf(host, allow_private)?;
+
     if let Ok(ip) = host_lc.parse::<IpAddr>() {
-        validate_egress_ip(ip)?;
+        if allow_private {
+            validate_never_metadata_ip(ip)?;
+        } else {
+            validate_egress_ip(ip)?;
+        }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    // Deterministic DNS override (used by live DNS-rebinding selftest!)
     let ips: Vec<IpAddr> = if let Some(map) = override_dns {
         if let Some(entries) = map.get(&host_lc) {
             entries.clone()
@@ -137,17 +164,90 @@ pub fn resolve_and_validate(
         addrs.map(|sa| sa.ip()).collect()
     };
 
+    finalize_validated_addrs(host, port, ips, allow_private)
+}
+
+/// Non-blocking async DNS-rebinding-safe resolver for `faraday-wire` proxy workers.
+pub async fn resolve_and_validate_async(
+    host: &str,
+    port: u16,
+    override_dns: Option<&HashMap<String, Vec<IpAddr>>>,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let host_lc = normalize_host_for_ssrf(host, allow_private)?;
+
+    if let Ok(ip) = host_lc.parse::<IpAddr>() {
+        if allow_private {
+            validate_never_metadata_ip(ip)?;
+        } else {
+            validate_egress_ip(ip)?;
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let ips: Vec<IpAddr> = if let Some(map) = override_dns {
+        if let Some(entries) = map.get(&host_lc) {
+            entries.clone()
+        } else {
+            return Err(format!("DNS override miss for '{host}' (fail-closed)"));
+        }
+    } else {
+        let addrs = tokio::net::lookup_host((host_lc.as_str(), port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+        addrs.map(|sa| sa.ip()).collect()
+    };
+
+    finalize_validated_addrs(host, port, ips, allow_private)
+}
+
+fn normalize_host_for_ssrf(host: &str, allow_private: bool) -> Result<String, String> {
+    let host_lc = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host_lc.is_empty() {
+        return Err("empty destination host".to_string());
+    }
+    if BLOCKED_METADATA_HOSTS.contains(&host_lc.as_str()) {
+        return Err(format!("SSRF blocked: cloud metadata hostname '{host}'"));
+    }
+    if !allow_private && (host_lc == "localhost" || host_lc.ends_with(".localhost")) {
+        return Err(format!("SSRF blocked: localhost hostname '{host}'"));
+    }
+    Ok(host_lc)
+}
+
+fn finalize_validated_addrs(
+    host: &str,
+    port: u16,
+    ips: Vec<IpAddr>,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
     if ips.is_empty() {
         return Err(format!("DNS returned zero addresses for '{host}'"));
     }
 
-    // Reject if ANY resolved address is private/loopback/metadata (defeats dual-record rebinding).
-    let mut validated = Vec::with_capacity(ips.len());
+    // Reject if ANY resolved address is forbidden (defeats dual-record rebinding).
+    let mut v4s = Vec::new();
+    let mut v6s = Vec::new();
     for ip in ips {
-        validate_egress_ip(ip)?;
-        validated.push(SocketAddr::new(ip, port));
+        if allow_private {
+            validate_never_metadata_ip(ip)?;
+        } else {
+            validate_egress_ip(ip)?;
+        }
+        let sa = SocketAddr::new(ip, port);
+        if ip.is_ipv4() {
+            v4s.push(sa);
+        } else {
+            v6s.push(sa);
+        }
     }
-    Ok(validated)
+    // Prefer IPv4 first so WSL2 setups with broken AAAA routing connect cleanly without stalling.
+    v4s.extend(v6s);
+    Ok(v4s)
 }
 
 #[cfg(test)]

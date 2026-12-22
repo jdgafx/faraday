@@ -6,8 +6,8 @@ use faraday_ci::{
     verify_diff, PackageManager, VerifyDiffOptions, DEFAULT_MIN_AGE_DAYS,
 };
 use faraday_core::{
-    load_or_create_signing_key, resolve_faraday_home, verify_receipt_file, FaradayError,
-    NetworkMode, Policy, Result, EXIT_FAIL_CLOSED,
+    collect_live_telemetry, load_or_create_signing_key, resolve_faraday_home, verify_receipt_file,
+    AgentPreset, FaradayError, NetworkMode, Policy, Result, EXIT_FAIL_CLOSED,
 };
 use faraday_hooks::{
     detect_duplicate_hooks, evaluate_post_tool, evaluate_pre_tool, export_mdm_bundle,
@@ -20,9 +20,11 @@ use faraday_sandbox::{
     snapshot::{capture_snapshot, diff_snapshot, undo_snapshot},
     validate_unsafe_no_sandbox_override,
 };
+#[cfg(unix)]
+use faraday_wire::serve_uds;
 use faraday_wire::{
-    init_local_ca, rewrite_mcp_config, run_stdio_mcp_wrap, serve_tcp, serve_uds,
-    tls_inspection_status, LocalCaPaths, PhantomVault, WireState,
+    init_local_ca, rewrite_mcp_config, run_stdio_mcp_wrap, serve_tcp, tls_inspection_status,
+    EphemeralCa, LocalCaPaths, PhantomVault, WireState,
 };
 use rand::RngCore;
 use std::fs;
@@ -70,12 +72,17 @@ enum Commands {
     Run {
         #[arg(long)]
         profile: Option<PathBuf>,
+        /// Agent work preset (`auto`, `claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`, or `strict` for zero extra network waveguides).
+        #[arg(long, default_value = "auto")]
+        preset: String,
         #[arg(long)]
         home: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
         allow_test_edits: bool,
+        #[arg(long)]
+        no_snapshot: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(short, long)]
@@ -84,6 +91,23 @@ enum Commands {
         unsafe_no_sandbox: bool,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+    /// Inspect host readiness across Linux, WSL2, macOS, and Windows (kernel LSMs, toolchains, CA, and quickstart commands).
+    Doctor {
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a ready-to-use `faraday.yaml` tailored to your project and coding agent preset.
+    Init {
+        /// Target agent preset (`claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`).
+        #[arg(long, default_value = "generic")]
+        preset: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
     },
     /// Manage zero-alias PATH shims for all 10 coding agent binaries.
     Shim {
@@ -371,16 +395,34 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     match cli.command {
         Commands::Run {
             profile,
+            preset,
             home,
             workspace,
             allow_test_edits,
+            no_snapshot,
             dry_run,
             verbose: _,
             unsafe_no_sandbox,
             cmd,
         } => {
             let ws = resolve_workspace_root(workspace.as_deref())?;
-            let policy = load_policy(profile.as_deref(), Some(&ws))?;
+            let mut policy = load_policy(profile.as_deref(), Some(&ws))?;
+
+            // Apply agent work preset ("filtered waveguides") unless `strict` requested.
+            let active_preset = if preset.eq_ignore_ascii_case("strict") {
+                None
+            } else if preset.eq_ignore_ascii_case("auto") {
+                Some(AgentPreset::detect_from_command(&cmd[0]))
+            } else {
+                Some(AgentPreset::parse(&preset).ok_or_else(|| {
+                    FaradayError::fail_closed(format!(
+                        "unknown --preset '{preset}' (use auto|claude|codex|gemini|agy|cursor|copilot|opencode|omp|generic|strict)"
+                    ))
+                })?)
+            };
+            if let Some(p) = active_preset {
+                policy.apply_preset(p);
+            }
 
             if dry_run {
                 let summary = dry_run_summary(&policy, &ws, allow_test_edits)?;
@@ -397,52 +439,115 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
             let faraday_home = resolve_faraday_home(home.as_deref())?;
             fs::create_dir_all(&faraday_home)?;
-            let _snap = capture_snapshot(&faraday_home, &ws)?;
+            // Fail closed if FARADAY_HOME is inside the writable workspace (protects signing & CA keys!).
+            Policy::validate_home_not_in_workspace(&faraday_home, &ws)?;
+
+            let snap_id = if no_snapshot {
+                None
+            } else {
+                Some(capture_snapshot(&faraday_home, &ws)?.id)
+            };
 
             let mut hmac_key = vec![0u8; 32];
             rand::thread_rng().fill_bytes(&mut hmac_key);
             let hmac_hex = hex::encode(&hmac_key);
 
+            // Auto-populate PhantomVault from host API keys so sandboxed agents only hold
+            // opaque placeholders and can never exfiltrate real credentials!
+            let mut vault = PhantomVault::new();
+            let mut phantom_env: Vec<(String, String)> = Vec::new();
+            if let Some(p) = active_preset {
+                for spec in p.phantom_env_specs() {
+                    if let Ok(real_val) = std::env::var(spec.env_var) {
+                        if !real_val.trim().is_empty() {
+                            let placeholder = format!("FARADAY_PHANTOM_{}", spec.env_var);
+                            vault.insert_for_host(&placeholder, &real_val, spec.host);
+                            phantom_env.push((spec.env_var.to_string(), placeholder));
+                        }
+                    }
+                }
+            }
+
+            // Use persistent `faraday tls init` CA if present; otherwise spin up a zero-disk-key
+            // per-run EphemeralCa so HTTPS LLM/registry traffic is DLP-inspected out of the box!
             let ca = LocalCaPaths::from_home(&faraday_home);
-            let ca_opt = if ca.exists() { Some(ca.cert_path.clone()) } else { None };
-            let ca_paths_state = if ca.exists() { Some(ca) } else { None };
+            let (ca_opt, ca_paths_state, ephemeral_ca_state, tls_label) = if ca.exists() {
+                (Some(ca.cert_path.clone()), Some(ca), None, "persistent-ca")
+            } else if policy.network.mode == NetworkMode::ProxyOnly {
+                let eph = Arc::new(EphemeralCa::generate()?);
+                (
+                    Some(eph.cert_path.clone()),
+                    None,
+                    Some(eph),
+                    "ephemeral-ram-ca",
+                )
+            } else {
+                (None, None, None, "deny-all")
+            };
+
+            let preset_label = active_preset.map(|p| p.as_str()).unwrap_or("strict");
+            let sandbox_home_overlay = active_preset.map(|p| faraday_home.join("homes").join(p.as_str()));
 
             let wire_tmp = tempfile::tempdir()?;
             let sock_path = wire_tmp.path().join("wire.sock");
+            #[allow(unused_mut)]
+            let mut macos_proxy_port: Option<u16> = None;
+
             let wire_task = if policy.network.mode == NetworkMode::ProxyOnly {
                 let signing_key = load_or_create_signing_key(&faraday_home)?;
                 let state = Arc::new(WireState {
                     session_id: format!("run-{}", chrono::Utc::now().timestamp()),
                     policy: policy.clone(),
-                    vault: PhantomVault::new(),
+                    vault,
                     signing_key,
                     receipt_log: faraday_home.join("audit/receipts.jsonl"),
                     ocsf_log: faraday_home.join("audit/ocsf.jsonl"),
                     bridge_hmac_key: hmac_key,
                     ca_paths: ca_paths_state,
+                    ephemeral_ca: ephemeral_ca_state,
                     extra_upstream_ca_pem: None,
-                    allow_hostname_only_connect: false,
+                    allow_hostname_only_connect: policy.network.allow_hostname_only_connect,
                     cost_per_request_usd: 0.001,
-                    allow_unattributed_tcp: false,
+                    allow_unattributed_tcp: cfg!(target_os = "macos"),
                     dns_override: None,
                     spent_usd: Arc::new(Mutex::new(0.0)),
                     tainted: Arc::new(Mutex::new(false)),
                     dns_lookups: Arc::new(Mutex::new(Vec::new())),
                 });
-                Some(serve_uds(sock_path.clone(), state).await?)
+                #[cfg(target_os = "linux")]
+                {
+                    Some(serve_uds(sock_path.clone(), state).await?)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let (bound, handle) = serve_tcp("127.0.0.1:0".parse().unwrap(), state).await?;
+                    macos_proxy_port = Some(bound.port());
+                    Some(handle)
+                }
             } else {
                 None
             };
 
+            let before_events = collect_live_telemetry(&faraday_home).total_events;
+            eprintln!(
+                "[faraday] cage={} preset={} tls={} phantom_keys={} snapshot={} (monitor: `faraday tui` or `faraday ui`)",
+                std::env::consts::OS,
+                preset_label,
+                tls_label,
+                phantom_env.len(),
+                snap_id.as_deref().unwrap_or("off")
+            );
+
             let rc = {
                 #[cfg(target_os = "linux")]
                 {
+                    let _ = macos_proxy_port;
                     let sock_ref = if policy.network.mode == NetworkMode::ProxyOnly {
                         Some(sock_path.as_path())
                     } else {
                         None
                     };
-                    faraday_sandbox::linux::run_linux_sandbox(
+                    faraday_sandbox::linux::run_linux_sandbox_with_home(
                         &policy,
                         &ws,
                         &cmd,
@@ -450,17 +555,31 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         sock_ref,
                         &hmac_hex,
                         ca_opt.as_deref(),
-                        Vec::new(),
+                        phantom_env,
+                        sandbox_home_overlay.as_deref(),
                     )?
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    faraday_sandbox::macos::run_seatbelt(&policy, &ws, &cmd, allow_test_edits, None)?
+                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay);
+                    faraday_sandbox::macos::run_seatbelt(
+                        &policy,
+                        &ws,
+                        &cmd,
+                        allow_test_edits,
+                        macos_proxy_port,
+                    )?
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(target_os = "windows")]
                 {
+                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay, macos_proxy_port);
+                    faraday_sandbox::windows::run_windows_sandbox(&ws, &cmd)?
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+                {
+                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay, macos_proxy_port);
                     return Err(FaradayError::fail_closed(
-                        "native sandbox unavailable; use WSL2, OpenShell MXC, Hyper-V, or Docker sbx >= v0.55.0",
+                        "native sandbox unavailable on this platform",
                     ));
                 }
             };
@@ -468,7 +587,54 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             if let Some(t) = wire_task {
                 t.abort();
             }
+            let after = collect_live_telemetry(&faraday_home);
+            let delta = after.total_events.saturating_sub(before_events);
+            if delta > 0 || snap_id.is_some() {
+                eprintln!(
+                    "[faraday] session exit={rc} | new_events={delta} (blocked={} redacted={}) | undo: `faraday undo{}`",
+                    after.blocked_events,
+                    after.redacted_events,
+                    snap_id
+                        .as_deref()
+                        .map(|id| format!(" --id {id}"))
+                        .unwrap_or_default()
+                );
+            }
             Ok(rc)
+        }
+        Commands::Doctor { home, json } => {
+            let faraday_home = resolve_faraday_home(home.as_deref())?;
+            run_doctor(&faraday_home, json)
+        }
+        Commands::Init { preset, out, force } => {
+            let p = AgentPreset::parse(&preset).ok_or_else(|| {
+                FaradayError::fail_closed(format!(
+                    "unknown preset '{preset}' (use claude|codex|gemini|agy|cursor|copilot|opencode|omp|generic)"
+                ))
+            })?;
+            let target = out.unwrap_or_else(|| PathBuf::from("faraday.yaml"));
+            if target.exists() && !force {
+                return Err(FaradayError::fail_closed(format!(
+                    "'{}' already exists (pass --force to overwrite)",
+                    target.display()
+                )));
+            }
+            let mut policy = Policy::default();
+            policy.apply_preset(p);
+            let yaml = policy.to_yaml_string()?;
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&target, yaml)?;
+            println!(
+                "Created {} (preset: {}). Next: `faraday doctor` or `faraday run -- {}`",
+                target.display(),
+                p.as_str(),
+                p.as_str()
+            );
+            Ok(0)
         }
         Commands::Shim { action } => match action {
             ShimCmd::Enable { all: _, home } => {
@@ -539,6 +705,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 ocsf_log: faraday_home.join("audit/ocsf.jsonl"),
                 bridge_hmac_key: hmac_key,
                 ca_paths: if ca.exists() { Some(ca) } else { None },
+                ephemeral_ca: None,
                 extra_upstream_ca_pem: None,
                 allow_hostname_only_connect: false,
                 cost_per_request_usd: 0.001,
@@ -604,8 +771,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let rc = run_stdio_mcp_wrap(
                 &cmd,
                 &signing_key,
-                &faraday_home.join("receipts.jsonl"),
-                &faraday_home.join("ocsf.jsonl"),
+                &faraday_home.join("audit/receipts.jsonl"),
+                &faraday_home.join("audit/ocsf.jsonl"),
                 &format!("mcp-{}", chrono::Utc::now().timestamp()),
                 max_retries,
             )?;
@@ -773,7 +940,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             } else {
                 println!(
-                    "\n=== FARADAY 10-POINT RED-TEAM SELFTEST ({}/{}) ===",
+                    "\n=== FARADAY RED-TEAM & WORK-READY SELFTEST ({}/{}) ===",
                     rep.passed, rep.total
                 );
                 for c in &rep.checks {
@@ -878,4 +1045,148 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
         }
     }
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let p = dir.join(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    let mut checks: Vec<serde_json::Value> = Vec::new();
+    let mut ready = true;
+
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap = faraday_sandbox::linux::find_bwrap();
+        let ll = faraday_sandbox::linux::probe_landlock_abi();
+        let is_wsl = fs::read_to_string("/proc/version")
+            .map(|v| v.to_ascii_lowercase().contains("microsoft"))
+            .unwrap_or(false);
+        let apparmor_restricts = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        if bwrap.is_err() || ll.is_err() {
+            ready = false;
+        }
+        checks.push(serde_json::json!({
+            "check": "bubblewrap (bwrap)",
+            "ok": bwrap.is_ok(),
+            "detail": bwrap.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string()),
+        }));
+        checks.push(serde_json::json!({
+            "check": "Linux Landlock LSM",
+            "ok": ll.is_ok(),
+            "detail": ll.as_ref().map(|v| format!("ABI v{v}")).unwrap_or_else(|e| e.to_string()),
+        }));
+        checks.push(serde_json::json!({
+            "check": "Environment",
+            "ok": !apparmor_restricts,
+            "detail": format!(
+                "{} | apparmor_restrict_unprivileged_userns={}",
+                if is_wsl { "WSL2 Linux" } else { "Native Linux" },
+                apparmor_restricts
+            ),
+        }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sb = faraday_sandbox::macos::find_sandbox_exec();
+        if sb.is_err() {
+            ready = false;
+        }
+        checks.push(serde_json::json!({
+            "check": "macOS Seatbelt (sandbox-exec)",
+            "ok": sb.is_ok(),
+            "detail": sb.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string()),
+        }));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let probe = faraday_sandbox::windows::probe_windows_environment();
+        let backend = faraday_sandbox::windows::select_windows_backend(&probe);
+        if backend.is_err() {
+            ready = false;
+        }
+        checks.push(serde_json::json!({
+            "check": "Windows Isolation Backend",
+            "ok": backend.is_ok(),
+            "detail": backend.as_ref().map(|b| format!("{b:?}")).unwrap_or_else(|e| e.to_string()),
+        }));
+    }
+
+    let detected_agents: Vec<String> = [
+        "claude", "codex", "agy", "gemini", "cursor", "copilot", "opencode", "omp", "cline", "goose",
+    ]
+    .iter()
+    .filter(|a| find_in_path(a).is_some())
+    .map(|a| (*a).to_string())
+    .collect();
+
+    let detected_toolchains: Vec<String> = ["git", "cargo", "node", "python3", "uv", "go"]
+        .iter()
+        .filter(|t| find_in_path(t).is_some())
+        .map(|t| (*t).to_string())
+        .collect();
+
+    let report = serde_json::json!({
+        "faraday_version": env!("CARGO_PKG_VERSION"),
+        "platform": format!("{os}/{arch}"),
+        "ready": ready,
+        "faraday_home": faraday_home.display().to_string(),
+        "tls_mode": tls_inspection_status(faraday_home),
+        "checks": checks,
+        "detected_agents": detected_agents,
+        "detected_toolchains": detected_toolchains,
+        "quickstart": [
+            "faraday init --preset claude",
+            "faraday run -- claude",
+            "faraday tui",
+            "faraday ui --port 48110",
+            "faraday selftest"
+        ]
+    });
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!("=== FARADAY DOCTOR ({os}/{arch}) ===");
+        println!("Ready       : {}", if ready { "YES" } else { "NO (see checks below)" });
+        println!("Home        : {}", faraday_home.display());
+        println!("TLS Inspect : {} (ephemeral in-memory CA auto-enabled during `faraday run`)", tls_inspection_status(faraday_home));
+        for c in &checks {
+            let badge = if c["ok"].as_bool().unwrap_or(false) { "OK  " } else { "FAIL" };
+            println!("[{badge}] {} — {}", c["check"].as_str().unwrap_or(""), c["detail"].as_str().unwrap_or(""));
+        }
+        println!(
+            "Agents      : {}",
+            if detected_agents.is_empty() { "none in PATH".to_string() } else { detected_agents.join(", ") }
+        );
+        println!(
+            "Toolchains  : {}",
+            if detected_toolchains.is_empty() { "none in PATH".to_string() } else { detected_toolchains.join(", ") }
+        );
+        println!("\nQuickstart:");
+        println!("  faraday init --preset claude   # create starter faraday.yaml");
+        println!("  faraday run -- claude          # auto-detects preset, toolchains, phantom keys & ephemeral CA");
+        println!("  faraday tui                    # real-time terminal monitoring console");
+        println!("  faraday ui --port 48110        # localhost web GUI + live SSE telemetry");
+    }
+    Ok(if ready { 0 } else { 1 })
 }

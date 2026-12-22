@@ -1,6 +1,6 @@
 use crate::dlp;
 use crate::ssrf;
-use crate::tls::{self, LocalCaPaths};
+use crate::tls::{self, EphemeralCa, LocalCaPaths};
 use crate::vault::PhantomVault;
 use ed25519_dalek::SigningKey;
 use faraday_core::{
@@ -14,7 +14,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -29,6 +31,8 @@ pub struct WireState {
     pub ocsf_log: PathBuf,
     pub bridge_hmac_key: Vec<u8>,
     pub ca_paths: Option<LocalCaPaths>,
+    /// Optional per-run in-memory ephemeral Root CA (private key never persisted to disk).
+    pub ephemeral_ca: Option<Arc<EphemeralCa>>,
     /// Optional additional trusted upstream CA PEM (e.g. for local HTTPS integration tests).
     pub extra_upstream_ca_pem: Option<Vec<u8>>,
     /// Explicitly allow hostname-only `CONNECT` tunnels without local CA inspection.
@@ -119,6 +123,7 @@ impl WireState {
 }
 
 /// Bind and serve `faraday-wire` on a Unix Domain Socket (used with `bwrap --unshare-net` `_net-bridge`).
+#[cfg(unix)]
 pub async fn serve_uds(sock_path: PathBuf, state: Arc<WireState>) -> Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = sock_path.parent() {
         std::fs::create_dir_all(parent)
@@ -270,6 +275,7 @@ fn identify_tcp_peer_tool(client_port: u16) -> Option<String> {
 trait AsyncRw: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncRw for T {}
 
+#[cfg(unix)]
 async fn handle_uds_client(stream: tokio::net::UnixStream, state: Arc<WireState>) -> std::io::Result<()> {
     let mut reader = BufReader::new(Box::new(stream) as Box<dyn AsyncRw>);
     let mut preamble = String::new();
@@ -315,10 +321,13 @@ async fn handle_buffered_http(
     let method = req_parts[0].to_string();
     let target = req_parts[1].to_string();
 
-    // Read headers (strict Content-Length parsing — never silently coerce to 0!)
+    // Read headers (strict anti-smuggling: reject duplicate Content-Length & TE+CL combinations)
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: usize = 0;
+    let mut saw_content_length = false;
+    let mut is_chunked = false;
     let mut host_header = String::new();
+    let max_body = state.policy.network.max_body_bytes.max(64 * 1024);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await? == 0 {
@@ -332,40 +341,108 @@ async fn handle_buffered_http(
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("transfer-encoding") {
+                if saw_content_length {
+                    let mut inner = reader.into_inner();
+                    return write_http_error(
+                        &mut inner,
+                        400,
+                        "Bad Request",
+                        "both Transfer-Encoding and Content-Length present (request smuggling blocked)",
+                    )
+                    .await;
+                }
+                if val.eq_ignore_ascii_case("chunked") {
+                    is_chunked = true;
+                    continue;
+                }
                 let mut inner = reader.into_inner();
                 return write_http_error(
                     &mut inner,
                     501,
                     "Not Implemented",
-                    "Transfer-Encoding rejected (fail-closed: prevents chunked body DLP bypass)",
+                    "unsupported Transfer-Encoding rejected (fail-closed)",
                 )
                 .await;
             }
             if key.eq_ignore_ascii_case("content-length") {
+                if is_chunked || saw_content_length {
+                    let mut inner = reader.into_inner();
+                    return write_http_error(
+                        &mut inner,
+                        400,
+                        "Bad Request",
+                        "duplicate or conflicting Content-Length header rejected (anti-smuggling)",
+                    )
+                    .await;
+                }
+                saw_content_length = true;
                 match val.parse::<usize>() {
-                    Ok(cl) if cl <= 2 * 1024 * 1024 => content_length = cl,
-                    _ => {
+                    Ok(cl) if cl <= max_body => content_length = cl,
+                    Ok(_) => {
+                        let mut inner = reader.into_inner();
+                        return write_http_error(
+                            &mut inner,
+                            413,
+                            "Payload Too Large",
+                            &format!("Content-Length exceeds max_body_bytes ({max_body})"),
+                        )
+                        .await;
+                    }
+                    Err(_) => {
                         let mut inner = reader.into_inner();
                         return write_http_error(
                             &mut inner,
                             400,
                             "Bad Request",
-                            "invalid or oversized Content-Length header",
+                            "invalid Content-Length header",
                         )
                         .await;
                     }
                 }
+                continue;
             } else if key.eq_ignore_ascii_case("host") {
+                if !host_header.is_empty() && !host_header.eq_ignore_ascii_case(&val) {
+                    let mut inner = reader.into_inner();
+                    return write_http_error(
+                        &mut inner,
+                        400,
+                        "Bad Request",
+                        "conflicting duplicate Host headers rejected (anti-fronting)",
+                    )
+                    .await;
+                }
                 host_header = val.clone();
             }
             headers.push((key, val));
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).await?;
-    }
+    let mut body = if is_chunked {
+        match read_chunked_body(&mut reader, max_body).await {
+            Ok(b) => b,
+            Err(ChunkReadError::TooLarge) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    413,
+                    "Payload Too Large",
+                    &format!("chunked body exceeds max_body_bytes ({max_body})"),
+                )
+                .await;
+            }
+            Err(ChunkReadError::Malformed(msg)) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 400, "Bad Request", &msg).await;
+            }
+            Err(ChunkReadError::Io(e)) => return Err(e),
+        }
+    } else if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        reader.read_exact(&mut buf).await?;
+        buf
+    } else {
+        Vec::new()
+    };
 
     let tool = default_tool;
     let (mut host, mut port, path, is_connect) = parse_target(&method, &target, &host_header);
@@ -374,7 +451,27 @@ async fn handle_buffered_http(
         port = tls_p;
     }
 
+    // Anti-domain-fronting: if client supplied an explicit Host header, its hostname MUST match
+    // the policy-checked URL/SNI authority!
+    if !is_connect && !host_header.is_empty() {
+        let (hdr_host, _) = split_host_port(&host_header, port);
+        if !hdr_host.is_empty()
+            && hdr_host.trim_end_matches('.').to_ascii_lowercase()
+                != host.trim_end_matches('.').to_ascii_lowercase()
+        {
+            let reason = format!(
+                "Host header '{hdr_host}' does not match target authority '{host}' (domain fronting blocked)"
+            );
+            let _ = state.record_event("domain_front_block", &tool, &host, "deny", &reason, host_header.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+        }
+    }
+
     // 1. PRE-DNS OUTBOUND DLP SCAN (runs BEFORE any DNS lookup or TCP connect!)
+    // On allowlisted LLM API hosts, redact secrets in-place so test fixtures / doc keys
+    // in conversation history do not permanently poison the agent session.
+    // On all non-LLM hosts, hard-block with 403 Forbidden pre-DNS.
     let mut scan_buf = String::new();
     scan_buf.push_str(&target);
     scan_buf.push('\n');
@@ -389,23 +486,35 @@ async fn handle_buffered_http(
     let dlp_report = dlp::scan_outbound_payload(&scan_buf);
     if dlp_report.blocked {
         let rule_ids: Vec<&str> = dlp_report.matches.iter().map(|m| m.rule_id.as_str()).collect();
-        let reason = format!(
-            "pre-DNS DLP blocked secret exfiltration ({})",
-            rule_ids.join(", ")
-        );
-        let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, scan_buf.as_bytes());
-        let mut inner = reader.into_inner();
-        return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+        if !is_connect && state.policy.is_dlp_redact_host(&host) {
+            let body_str = String::from_utf8_lossy(&body).to_string();
+            let (clean_body, _) = dlp::redact_outbound_payload(&body_str);
+            body = clean_body.into_bytes();
+            let reason = format!(
+                "pre-DNS DLP redacted secret(s) in-place for LLM host ({})",
+                rule_ids.join(", ")
+            );
+            let _ = state.record_event("dlp_redact", &tool, &host, "redact", &reason, scan_buf.as_bytes());
+        } else {
+            let reason = format!(
+                "pre-DNS DLP blocked secret exfiltration ({})",
+                rule_ids.join(", ")
+            );
+            let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, scan_buf.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+        }
     }
 
     // 2. Per-tool L7 host/method/path policy check
     if is_connect {
-        // Check if TLS inspection is active; without MITM we cannot inspect HTTP methods or bodies,
-        // so hostname-only tunnels are refused unless explicitly opted in AND host/tool allows writes.
-        let has_ca = state.ca_paths.as_ref().is_some_and(|c| c.exists());
+        let has_ca = state.ephemeral_ca.is_some()
+            || state.ca_paths.as_ref().is_some_and(|c| c.exists());
         if !has_ca {
-            if !state.allow_hostname_only_connect {
-                let reason = "HTTPS CONNECT without local CA refused (fail-closed): read-only rules require `faraday tls init` for method and body DLP inspection";
+            let allow_host_only = state.allow_hostname_only_connect
+                || state.policy.network.allow_hostname_only_connect;
+            if !allow_host_only {
+                let reason = "HTTPS CONNECT without local CA refused (fail-closed): read-only rules require ephemeral CA or `faraday tls init` for method and body DLP inspection";
                 let _ = state.record_event("connect_policy_block", &tool, &host, "deny", reason, target.as_bytes());
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", reason).await;
@@ -445,7 +554,8 @@ async fn handle_buffered_http(
         }
     }
 
-    // 4. DNS-rebinding-safe SSRF validation (reuses pre_validated_addr on decrypted inner CONNECT)
+    // 4. Async DNS-rebinding-safe SSRF validation (supports opt-in allow_private_hosts; never metadata)
+    let allow_private = state.policy.is_private_host_allowed(&host);
     let addrs = if let Some(addr) = pre_validated_addr {
         vec![addr]
     } else {
@@ -454,7 +564,14 @@ async fn handle_buffered_http(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(host.clone());
-        match ssrf::resolve_and_validate(&host, port, state.dns_override.as_ref()) {
+        match ssrf::resolve_and_validate_async(
+            &host,
+            port,
+            state.dns_override.as_ref(),
+            allow_private,
+        )
+        .await
+        {
             Ok(a) => a,
             Err(reason) => {
                 let _ = state.record_event("ssrf_block", &tool, &host, "deny", &reason, target.as_bytes());
@@ -467,7 +584,13 @@ async fn handle_buffered_http(
     // 5. Phantom token substitution (ONLY for authorized tool/host/method/path)
     let mut forwarded_headers = Vec::with_capacity(headers.len());
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("proxy-connection") || k.eq_ignore_ascii_case("proxy-authorization") {
+        if k.eq_ignore_ascii_case("proxy-connection")
+            || k.eq_ignore_ascii_case("proxy-authorization")
+            || k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("connection")
+        {
             continue;
         }
         let check_method = if is_connect { "GET" } else { method.as_str() };
@@ -484,10 +607,19 @@ async fn handle_buffered_http(
     let mut inner = reader.into_inner();
 
     if is_connect {
-        // Opt-in local CA TLS inspection: mint leaf cert BEFORE sending 200 Connection Established!
+        // Ephemeral in-memory CA OR persistent local CA TLS inspection: mint leaf cert BEFORE 200!
         if allow_tls_mitm {
-            if let Some(ref ca) = state.ca_paths {
-                let server_cfg = match tls::mint_host_server_config(ca, &host) {
+            let minted = if let Some(ref eph) = state.ephemeral_ca {
+                Some(eph.mint_host_server_config(&host))
+            } else {
+                state
+                    .ca_paths
+                    .as_ref()
+                    .filter(|c| c.exists())
+                    .map(|ca| tls::mint_host_server_config(ca, &host))
+            };
+            if let Some(mint_res) = minted {
+                let server_cfg = match mint_res {
                     Ok(cfg) => cfg,
                     Err(e) => {
                         let msg = format!("fail-closed TLS leaf mint error: {e}");
@@ -568,7 +700,7 @@ async fn handle_buffered_http(
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         inner.flush().await?;
-        let mut upstream = TcpStream::connect(addrs[0]).await?;
+        let mut upstream = connect_any_validated(&addrs).await?;
         let _ = tokio::io::copy_bidirectional(&mut inner, &mut upstream).await;
         return Ok(());
     }
@@ -591,9 +723,8 @@ async fn handle_buffered_http(
         .await;
     }
 
-    // Connect upstream using validated resolved SocketAddr (defeats DNS rebinding TOCTOU).
-    // If request arrived inside a decrypted CONNECT tunnel, re-encrypt upstream with tokio-rustls!
-    let tcp_up = TcpStream::connect(addrs[0]).await?;
+    // Connect upstream using validated resolved SocketAddrs with IPv4/IPv6 fallback (WSL2 safe).
+    let tcp_up = connect_any_validated(&addrs).await?;
     let mut upstream: Box<dyn AsyncRw> = if let Some((ref tls_host, _)) = upstream_tls {
         let tls_cfg = build_upstream_tls_config(state.extra_upstream_ca_pem.as_deref())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -618,16 +749,19 @@ async fn handle_buffered_http(
         None => norm_path,
     };
 
-    let mut out_req = format!("{method} {forward_target} HTTP/1.1\r\n");
-    let mut saw_host = false;
+    // Always pin Host header to the policy-checked authority (defeats domain fronting).
+    let is_default_port = (upstream_tls.is_some() && port == 443) || (upstream_tls.is_none() && port == 80);
+    let canonical_host = if is_default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut out_req = format!("{method} {forward_target} HTTP/1.1\r\nHost: {canonical_host}\r\n");
     for (k, v) in &forwarded_headers {
-        if k.eq_ignore_ascii_case("host") {
-            saw_host = true;
-        }
         out_req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !saw_host {
-        out_req.push_str(&format!("Host: {host}\r\n"));
+    if !body.is_empty() || saw_content_length || is_chunked {
+        out_req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     out_req.push_str("Connection: close\r\n\r\n");
     upstream.write_all(out_req.as_bytes()).await?;
@@ -639,9 +773,84 @@ async fn handle_buffered_http(
     Ok(())
 }
 
+enum ChunkReadError {
+    TooLarge,
+    Malformed(String),
+    Io(std::io::Error),
+}
+
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> std::result::Result<Vec<u8>, ChunkReadError> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line).await.map_err(ChunkReadError::Io)?;
+        if n == 0 {
+            return Err(ChunkReadError::Malformed("unexpected EOF in chunked body".to_string()));
+        }
+        let hex_part = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| ChunkReadError::Malformed(format!("invalid chunk size '{hex_part}'")))?;
+        if chunk_len == 0 {
+            // Drain optional trailers until blank line
+            loop {
+                let mut t = String::new();
+                let tn = reader.read_line(&mut t).await.map_err(ChunkReadError::Io)?;
+                if tn == 0 || t.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_body {
+            return Err(ChunkReadError::TooLarge);
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..]).await.map_err(ChunkReadError::Io)?;
+        // Consume trailing CRLF after chunk data
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await.map_err(ChunkReadError::Io)?;
+    }
+    Ok(out)
+}
+
+async fn connect_any_validated(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no resolved addresses to connect")))
+}
+
 fn build_upstream_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Also load system CA bundle if present (supports corporate proxies like Zscaler/Netskope).
+    for sys_bundle in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        if let Ok(bytes) = std::fs::read(sys_bundle) {
+            let mut cursor = std::io::Cursor::new(bytes.as_slice());
+            if let Ok(certs) = rustls_pemfile_minimal(&mut cursor) {
+                for cert in certs {
+                    let _ = roots.add(cert);
+                }
+            }
+        }
+    }
     if let Some(pem_bytes) = extra_ca_pem {
         let mut cursor = std::io::Cursor::new(pem_bytes);
         let certs = rustls_pemfile_minimal(&mut cursor)?;
@@ -651,6 +860,7 @@ fn build_upstream_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::
             })?;
         }
     }
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -774,6 +984,7 @@ mod tests {
             ocsf_log: dir.join("ocsf.jsonl"),
             bridge_hmac_key: vec![7u8; 32],
             ca_paths: None,
+            ephemeral_ca: None,
             extra_upstream_ca_pem: None,
             allow_hostname_only_connect: false,
             cost_per_request_usd: 0.01,
@@ -851,13 +1062,32 @@ mod tests {
         assert!(resp_conn.starts_with("HTTP/1.1 403"), "expected 403, got {resp_conn}");
         assert!(resp_conn.contains("faraday tls init"), "got {resp_conn}");
 
-        // 3. Transfer-Encoding: chunked rejected with 501 (prevents chunked DLP bypass)
-        let resp_te = send_raw(
+        // 3b. Chunked encoding is safely decoded & DLP-scanned (blocks chunked secret pre-DNS!)
+        let resp_te_dlp = send_raw(
             addr,
-            "POST http://api.github.com/x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+            "POST http://api.github.com/x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n14\r\nAKIAIOSFODNN7EXAMPLE\r\n0\r\n\r\n",
         )
         .await;
-        assert!(resp_te.starts_with("HTTP/1.1 501"), "got {resp_te}");
+        assert!(resp_te_dlp.starts_with("HTTP/1.1 403"), "got {resp_te_dlp}");
+        assert!(resp_te_dlp.contains("pre-DNS DLP"), "got {resp_te_dlp}");
+
+        // 3c. Duplicate Content-Length rejected with 400 (anti-smuggling!)
+        let resp_dup_cl = send_raw(
+            addr,
+            "GET http://api.github.com/x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 0\r\nContent-Length: 4\r\n\r\ntest",
+        )
+        .await;
+        assert!(resp_dup_cl.starts_with("HTTP/1.1 400"), "got {resp_dup_cl}");
+        assert!(resp_dup_cl.contains("duplicate"), "got {resp_dup_cl}");
+
+        // 3d. Host header mismatch rejected with 403 (anti-domain-fronting!)
+        let resp_front = send_raw(
+            addr,
+            "GET http://api.github.com/x HTTP/1.1\r\nHost: evil.attacker.example\r\n\r\n",
+        )
+        .await;
+        assert!(resp_front.starts_with("HTTP/1.1 403"), "got {resp_front}");
+        assert!(resp_front.contains("domain fronting"), "got {resp_front}");
 
         // 4. Invalid Content-Length rejected with 400
         let resp_cl = send_raw(

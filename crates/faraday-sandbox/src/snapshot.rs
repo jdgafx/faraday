@@ -1,15 +1,19 @@
 use chrono::Utc;
-use faraday_core::{FaradayError, Result};
+use faraday_core::{is_safe_env_template, sha256_hex, FaradayError, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const MAX_SNAPSHOTS_PER_WORKSPACE: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     pub id: String,
     pub created_at: String,
     pub workspace: String,
+    #[serde(default)]
+    pub workspace_key: String,
     pub snapshot_dir: String,
     pub mode: String,
 }
@@ -18,11 +22,21 @@ fn snapshots_root(faraday_home: &Path) -> PathBuf {
     faraday_home.join("snapshots")
 }
 
-/// Capture a lightweight copy-on-write snapshot before running an agent.
-/// Uses `cp -a --reflink=auto` (instant CoW clones on XFS/Btrfs/APFS) while skipping
-/// heavy build artifacts like `target/` and `node_modules/`.
+fn workspace_key(workspace: &Path) -> String {
+    let canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let hash = sha256_hex(canon.to_string_lossy().as_bytes());
+    hash[..12].to_string()
+}
+
+/// Capture a fast, secret-free, workspace-scoped copy-on-write snapshot before running an agent.
+/// - Excludes `.git`, `.env`, `.env.*` (except safe templates), `*.local.json`, `target`, `node_modules`, `.venv`, `vendor`
+/// - Uses zero-subprocess native `FICLONE` CoW ioctl on Linux (fallback `fs::copy`), avoiding per-file `cp` fork storms
+/// - Automatically prunes older snapshots beyond `MAX_SNAPSHOTS_PER_WORKSPACE`
 pub fn capture_snapshot(faraday_home: &Path, workspace: &Path) -> Result<SnapshotMeta> {
-    let id = format!("snap-{}", Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
+    let ws_key = workspace_key(workspace);
+    let id = format!("snap-{ws_key}-{}", Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
     let snap_dir = snapshots_root(faraday_home).join(&id);
     let tree_dir = snap_dir.join("tree");
     fs::create_dir_all(&tree_dir)
@@ -35,25 +49,66 @@ pub fn capture_snapshot(faraday_home: &Path, workspace: &Path) -> Result<Snapsho
         id: id.clone(),
         created_at: Utc::now().to_rfc3339(),
         workspace: workspace.display().to_string(),
+        workspace_key: ws_key.clone(),
         snapshot_dir: snap_dir.display().to_string(),
         mode: if cfg!(target_os = "macos") {
-            "apfs-reflink".to_string()
+            "apfs-copy".to_string()
+        } else if cfg!(target_os = "linux") {
+            "linux-ficlone-cow".to_string()
         } else {
-            "cow-reflink-auto".to_string()
+            "fast-copy".to_string()
         },
     };
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|e| FaradayError::fail_closed(format!("snapshot metadata error: {e}")))?;
     fs::write(snap_dir.join("meta.json"), meta_json)
         .map_err(|e| FaradayError::fail_closed(format!("failed to write snapshot meta: {e}")))?;
+    fs::write(
+        snapshots_root(faraday_home).join(format!("LATEST-{ws_key}")),
+        format!("{id}\n"),
+    )
+    .map_err(|e| FaradayError::fail_closed(format!("failed to update workspace LATEST: {e}")))?;
     fs::write(snapshots_root(faraday_home).join("LATEST"), format!("{id}\n"))
         .map_err(|e| FaradayError::fail_closed(format!("failed to update LATEST snapshot: {e}")))?;
 
+    let _ = prune_old_snapshots(faraday_home, &ws_key);
     Ok(meta)
 }
 
 fn should_skip_entry(name: &str) -> bool {
-    matches!(name, "target" | "node_modules" | ".faraday-tmp")
+    if matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".venv" | "venv" | "vendor" | ".faraday-tmp"
+    ) {
+        return true;
+    }
+    if name == ".env" || name.ends_with(".local.json") {
+        return true;
+    }
+    if name.starts_with(".env.") && !is_safe_env_template(name) {
+        return true;
+    }
+    false
+}
+
+/// Fast in-process CoW file copy (Linux `FICLONE` ioctl -> instant reflink on XFS/Btrfs; falls back to `fs::copy`).
+fn copy_file_fast(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        if let (Ok(in_f), Ok(out_f)) = (File::open(src), File::create(dst)) {
+            let rc = unsafe { libc::ioctl(out_f.as_raw_fd(), FICLONE as _, in_f.as_raw_fd()) };
+            if rc == 0 {
+                if let Ok(meta) = in_f.metadata() {
+                    let _ = out_f.set_permissions(meta.permissions());
+                }
+                return Ok(());
+            }
+        }
+    }
+    fs::copy(src, dst)?;
+    Ok(())
 }
 
 fn copy_dir_cow(src: &Path, dst: &Path, copied_any: &mut bool) -> Result<()> {
@@ -71,23 +126,7 @@ fn copy_dir_cow(src: &Path, dst: &Path, copied_any: &mut bool) -> Result<()> {
         if ft.is_dir() {
             copy_dir_cow(&src_path, &dst_path, copied_any)?;
         } else if ft.is_file() {
-            // Try instant CoW reflink via `cp --reflink=auto` on Unix, fallback to std::fs::copy
-            #[cfg(unix)]
-            {
-                let status = Command::new("cp")
-                    .arg("--reflink=auto")
-                    .arg("-p")
-                    .arg(&src_path)
-                    .arg(&dst_path)
-                    .status();
-                if !matches!(status, Ok(s) if s.success()) {
-                    fs::copy(&src_path, &dst_path)?;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                fs::copy(&src_path, &dst_path)?;
-            }
+            copy_file_fast(&src_path, &dst_path)?;
             *copied_any = true;
         } else if ft.is_symlink() {
             #[cfg(unix)]
@@ -97,6 +136,28 @@ fn copy_dir_cow(src: &Path, dst: &Path, copied_any: &mut bool) -> Result<()> {
                 *copied_any = true;
             }
         }
+    }
+    Ok(())
+}
+
+fn prune_old_snapshots(faraday_home: &Path, ws_key: &str) -> Result<()> {
+    let root = snapshots_root(faraday_home);
+    let prefix = format!("snap-{ws_key}-");
+    let mut ids: Vec<String> = fs::read_dir(&root)?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&prefix) && e.path().is_dir() {
+                Some(n)
+            } else {
+                None
+            }
+        })
+        .collect();
+    ids.sort();
+    while ids.len() > MAX_SNAPSHOTS_PER_WORKSPACE {
+        let oldest = ids.remove(0);
+        let _ = fs::remove_dir_all(root.join(oldest));
     }
     Ok(())
 }
@@ -118,13 +179,22 @@ fn validate_snapshot_id(id: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Resolve a snapshot by id or `LATEST`.
-pub fn load_snapshot(faraday_home: &Path, id: Option<&str>) -> Result<SnapshotMeta> {
+/// Resolve a snapshot by explicit id, or workspace-scoped `LATEST-<key>` (falling back to global `LATEST`).
+pub fn load_snapshot_for_workspace(
+    faraday_home: &Path,
+    workspace: Option<&Path>,
+    id: Option<&str>,
+) -> Result<SnapshotMeta> {
     let snap_id = match id {
         Some(s) => validate_snapshot_id(s)?,
         None => {
-            let latest = snapshots_root(faraday_home).join("LATEST");
-            let raw_id = fs::read_to_string(&latest)
+            let ws_latest = workspace.map(|w| {
+                snapshots_root(faraday_home).join(format!("LATEST-{}", workspace_key(w)))
+            });
+            let chosen = ws_latest
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| snapshots_root(faraday_home).join("LATEST"));
+            let raw_id = fs::read_to_string(&chosen)
                 .map_err(|_| FaradayError::fail_closed("no snapshot found (missing LATEST)"))?;
             validate_snapshot_id(&raw_id)?
         }
@@ -134,6 +204,12 @@ pub fn load_snapshot(faraday_home: &Path, id: Option<&str>) -> Result<SnapshotMe
         .map_err(|e| FaradayError::fail_closed(format!("failed to read snapshot meta: {e}")))?;
     serde_json::from_str(&raw)
         .map_err(|e| FaradayError::fail_closed(format!("invalid snapshot meta: {e}")))
+}
+
+/// Resolve a snapshot by id or `LATEST`.
+pub fn load_snapshot(faraday_home: &Path, id: Option<&str>) -> Result<SnapshotMeta> {
+    let cwd = std::env::current_dir().ok();
+    load_snapshot_for_workspace(faraday_home, cwd.as_deref(), id)
 }
 
 /// Produce a unified diff between the snapshot and the current workspace.

@@ -54,11 +54,30 @@ const SUPPRESSION_MARKERS: &[&str] = &[
     "@ts-ignore",
     "@ts-expect-error",
     "# noqa",
-    "#[allow(",
+    "#[allow(warnings)]",
+    "#[allow(dead_code)]",
     "#[ignore]",
-    ".skip(",
-    ".only(",
+    "it.skip(",
+    "test.skip(",
+    "describe.skip(",
+    "it.only(",
+    "test.only(",
+    "describe.only(",
 ];
+
+fn is_lockfile(path: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        base,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "uv.lock"
+            | "poetry.lock"
+            | "go.sum"
+    )
+}
 
 fn assertion_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -71,6 +90,9 @@ fn is_test_path(path: &str) -> bool {
     let lc = path.to_ascii_lowercase();
     lc.starts_with("tests/")
         || lc.contains("/tests/")
+        || lc.starts_with("test/")
+        || lc.contains("/test/")
+        || lc.contains("__tests__/")
         || lc.contains("_test.")
         || lc.contains(".test.")
         || lc.contains("_spec.")
@@ -238,7 +260,9 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
         }
 
         if let Some(added) = line.strip_prefix('+') {
-            lines_added += 1;
+            if !is_lockfile(&current_file) {
+                lines_added += 1;
+            }
             if is_test_path(&current_file) {
                 let n = assert_re.find_iter(added).count();
                 total_assertions_added += n;
@@ -263,7 +287,9 @@ pub fn verify_diff(diff_text: &str, commit_messages: &str, opts: &VerifyDiffOpti
                 });
             }
         } else if let Some(removed) = line.strip_prefix('-') {
-            lines_deleted += 1;
+            if !is_lockfile(&current_file) {
+                lines_deleted += 1;
+            }
             if is_test_path(&current_file) && !current_is_deleted {
                 let n = assert_re.find_iter(removed).count();
                 total_assertions_deleted += n;

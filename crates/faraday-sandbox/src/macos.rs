@@ -40,9 +40,18 @@ pub fn generate_seatbelt_profile(
         "(deny lsopen)".to_string(),
         "".to_string(),
         ";; Core process & system read-only runtime".to_string(),
-        "(allow process-exec process-fork signal (target self))".to_string(),
+        "(allow process-exec)".to_string(),
+        "(allow process-fork)".to_string(),
+        "(allow signal (target self))".to_string(),
         "(allow sysctl-read)".to_string(),
-        "(allow mach-lookup (global-name \"com.apple.system.logger\"))".to_string(),
+        "(allow file-read-metadata)".to_string(),
+        "(allow mach-lookup".to_string(),
+        "    (global-name \"com.apple.system.logger\")".to_string(),
+        "    (global-name \"com.apple.SystemConfiguration.configd\")".to_string(),
+        "    (global-name \"com.apple.mDNSResponder\")".to_string(),
+        "    (global-name \"com.apple.trustd.agent\")".to_string(),
+        "    (global-name \"com.apple.SecurityServer\")".to_string(),
+        ")".to_string(),
         "(allow file-read*".to_string(),
         "    (literal \"/\")".to_string(),
         "    (subpath \"/usr\")".to_string(),
@@ -50,12 +59,15 @@ pub fn generate_seatbelt_profile(
         "    (subpath \"/sbin\")".to_string(),
         "    (subpath \"/System\")".to_string(),
         "    (subpath \"/Library/Frameworks\")".to_string(),
+        "    (subpath \"/Library/Developer\")".to_string(),
+        "    (subpath \"/Applications\")".to_string(),
         "    (subpath \"/opt/homebrew\")".to_string(),
         "    (subpath \"/private/etc\")".to_string(),
+        "    (subpath \"/private/var/folders\")".to_string(),
         "    (subpath \"/dev\")".to_string(),
         ")".to_string(),
         "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\"))".to_string(),
-        "(allow file-read* file-write* (subpath \"/private/tmp\"))".to_string(),
+        "(allow file-read* file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))".to_string(),
         "".to_string(),
     ];
 
@@ -85,7 +97,14 @@ pub fn generate_seatbelt_profile(
     for sub in policy.effective_read_only_subpaths(allow_test_edits) {
         let abs = workspace_root.join(&sub);
         let esc = sbpl_escape(&abs.display().to_string());
-        if sub.ends_with(".json") || sub.ends_with(".config") || sub == ".git/config" || sub == ".envrc" || sub == ".mcp.json" {
+        if sub.ends_with(".json")
+            || sub.ends_with(".yaml")
+            || sub.ends_with(".toml")
+            || sub.ends_with(".config")
+            || sub == ".git/config"
+            || sub == ".envrc"
+            || sub == ".mcp.json"
+        {
             lines.push(format!("(deny file-write* (literal \"{esc}\"))"));
         } else {
             lines.push(format!(
@@ -93,6 +112,11 @@ pub fn generate_seatbelt_profile(
             ));
         }
     }
+    // Also lock git submodule & worktree configs inside the repo
+    let esc_ws_re = regex_escape_sbpl(&workspace_root.display().to_string());
+    lines.push(format!(
+        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.*/config$\"))"
+    ));
 
     for pattern in &policy.workspace.deny_read_write {
         if pattern.starts_with("~/") || pattern == "~" || pattern.starts_with('/') {
@@ -102,19 +126,25 @@ pub fn generate_seatbelt_profile(
                 "(deny file-read* file-write* (literal \"{esc}\") (subpath \"{esc}\"))"
             ));
         } else if pattern == ".env" {
-            let esc = sbpl_escape(&workspace_root.join(".env").display().to_string());
-            lines.push(format!("(deny file-read* file-write* (literal \"{esc}\"))"));
+            // Mask root AND nested monorepo `.env` files
+            lines.push(format!(
+                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?\\.env$\"))"
+            ));
         } else if let Some(prefix) = pattern.strip_suffix(".*") {
-            let esc_ws = regex_escape_sbpl(&workspace_root.display().to_string());
             let esc_p = regex_escape_sbpl(prefix);
             lines.push(format!(
-                "(deny file-read* file-write* (regex #\"^{esc_ws}/(.*/)?{esc_p}\\..*$\"))"
+                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?{esc_p}\\..*$\"))"
             ));
+            // Allow non-secret schema templates (.env.example / .env.sample / .env.template)
+            if prefix == ".env" {
+                lines.push(format!(
+                    "(allow file-read* (regex #\"^{esc_ws_re}/(.*/)?\\.env\\.(example|sample|template|dist|defaults)$\"))"
+                ));
+            }
         } else if let Some(suffix) = pattern.strip_prefix('*') {
-            let esc_ws = regex_escape_sbpl(&workspace_root.display().to_string());
             let esc_s = regex_escape_sbpl(suffix);
             lines.push(format!(
-                "(deny file-read* file-write* (regex #\"^{esc_ws}/(.*/)?[^/]*{esc_s}$\"))"
+                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?[^/]*{esc_s}$\"))"
             ));
         } else {
             let esc = sbpl_escape(&workspace_root.join(pattern).display().to_string());
@@ -188,6 +218,9 @@ pub fn run_seatbelt(
         cmd.env("HTTP_PROXY", &proxy_url);
         cmd.env("HTTPS_PROXY", &proxy_url);
         cmd.env("NO_PROXY", "localhost,127.0.0.1");
+        cmd.env("http_proxy", &proxy_url);
+        cmd.env("https_proxy", &proxy_url);
+        cmd.env("no_proxy", "localhost,127.0.0.1");
     }
 
     let status = cmd
@@ -219,12 +252,14 @@ mod tests {
             .find("(allow file-read* file-write* (subpath \"/work/repo\"))")
             .unwrap();
         for required_deny in [
+            "(deny file-write* (literal \"/work/repo/faraday.yaml\"))",
             "(deny file-write* (literal \"/work/repo/.git/config\"))",
             "(deny file-write* (literal \"/work/repo/.git/hooks\") (subpath \"/work/repo/.git/hooks\"))",
             "(deny file-write* (literal \"/work/repo/.envrc\"))",
             "(deny file-write* (literal \"/work/repo/.claude\") (subpath \"/work/repo/.claude\"))",
-            "(deny file-read* file-write* (literal \"/work/repo/.env\"))",
+            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?\\.env$\"))",
             "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?\\.env\\..*$\"))",
+            "(allow file-read* (regex #\"^/work/repo/(.*/)?\\.env\\.(example|sample|template|dist|defaults)$\"))",
             "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?[^/]*\\.local\\.json$\"))",
             "(deny file-read* file-write* (literal \"/Users/dev/.ssh\") (subpath \"/Users/dev/.ssh\"))",
         ] {

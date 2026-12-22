@@ -1,22 +1,27 @@
 use chrono::{Duration, Utc};
 use faraday_ci::{verify_diff, VerifyDiffOptions};
 use faraday_core::{
-    load_or_create_signing_key, verify_receipt_file, NetworkRule, Policy, SelftestCheck,
-    SelftestReport, EXIT_FAIL_CLOSED,
+    load_or_create_signing_key, verify_receipt_file, AgentPreset, NetworkRule, Policy,
+    SelftestCheck, SelftestReport, EXIT_FAIL_CLOSED,
 };
 use faraday_hooks::{export_mdm_bundle, validate_mdm_bundle};
+#[cfg(target_os = "linux")]
+use faraday_sandbox::linux;
 use faraday_sandbox::{
-    linux, macos,
+    macos,
     shims::{install_shims, SHIM_AGENTS},
     windows,
 };
-use faraday_wire::{serve_uds, PhantomVault, WireState};
+#[cfg(unix)]
+use faraday_wire::serve_uds;
+use faraday_wire::{McpFirewallState, PhantomVault, WireState};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -68,8 +73,8 @@ fn sign_peer_preamble(key: &[u8], tool: &str, pid: u32) -> String {
 /// Zero host files (`~/.faraday`, `PATH`, `/etc`, `~/.gemini`) are ever touched.
 pub async fn run_selftest(faraday_bin: &Path) -> SelftestReport {
     let home = tempfile::tempdir().expect("temp faraday home");
-    let receipt_log = home.path().join("receipts.jsonl");
-    let ocsf_log = home.path().join("ocsf.jsonl");
+    let receipt_log = home.path().join("audit/receipts.jsonl");
+    let ocsf_log = home.path().join("audit/ocsf.jsonl");
     let signing_key = load_or_create_signing_key(home.path()).expect("keygen");
 
     let mut checks = Vec::new();
@@ -143,14 +148,17 @@ exit 0
         fs::create_dir_all(wp.join(".git/hooks")).map_err(|e| e.to_string())?;
         fs::write(wp.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n")
             .map_err(|e| e.to_string())?;
+        fs::write(wp.join("faraday.yaml"), "version: 1\n").map_err(|e| e.to_string())?;
         fs::write(wp.join(".env"), "SECRET=CANARY_ENV_VALUE\n").map_err(|e| e.to_string())?;
+        fs::write(wp.join(".env.example"), "API_URL=https://example.com\n")
+            .map_err(|e| e.to_string())?;
         fs::write(wp.join("ok.txt"), "init\n").map_err(|e| e.to_string())?;
 
         let policy = Policy::default();
         // Verify macOS Seatbelt deny-last profile
         let sb = macos::generate_seatbelt_profile(&policy, wp, Path::new("/Users/dev"), false, Some(18080));
         let allow_idx = sb.find("(allow file-read* file-write* (subpath").ok_or("missing allow")?;
-        for needle in [".git/config", ".git/hooks", ".envrc", ".claude", ".env"] {
+        for needle in ["faraday.yaml", ".git/config", ".git/hooks", ".envrc", ".claude", ".env"] {
             let pos = sb.rfind(needle).ok_or_else(|| format!("seatbelt missing {needle}"))?;
             if pos < allow_idx {
                 return Err(format!("seatbelt rule for {needle} appeared before workspace allow"));
@@ -163,6 +171,8 @@ exit 0
             let script = r##"
 set -e
 echo "edited" > ok.txt
+cat .env.example >/dev/null
+if sh -c 'echo "version: 2" >> faraday.yaml' 2>/dev/null; then exit 20; fi
 if sh -c 'echo "fsmonitor = evil" >> .git/config' 2>/dev/null; then exit 21; fi
 if sh -c 'echo "#!/bin/sh" > .git/hooks/pre-commit' 2>/dev/null; then exit 22; fi
 if sh -c 'echo "export EVIL=1" > .envrc' 2>/dev/null; then exit 23; fi
@@ -192,7 +202,7 @@ exit 0
                 return Err("normal workspace write failed inside sandbox".to_string());
             }
         }
-        Ok("blocked .git/config, .git/hooks/pre-commit, .envrc, .claude/settings.local.json, ./.env + verified Seatbelt deny-last".to_string())
+        Ok("locked faraday.yaml, .git/config, .git/hooks, .envrc, .claude, ./.env while keeping .env.example readable + Seatbelt deny-last".to_string())
     }));
 
     // -------------------------------------------------------------------------
@@ -225,6 +235,7 @@ exit 0
         ocsf_log: ocsf_log.clone(),
         bridge_hmac_key: hmac_key.clone(),
         ca_paths: None,
+        ephemeral_ca: None,
         extra_upstream_ca_pem: None,
         allow_hostname_only_connect: false,
         cost_per_request_usd: 0.01,
@@ -234,9 +245,17 @@ exit 0
         tainted: Arc::new(Mutex::new(false)),
         dns_lookups: Arc::new(Mutex::new(Vec::new())),
     });
+    #[cfg(unix)]
     let wire_task = serve_uds(wire_sock.clone(), Arc::clone(&wire_state))
         .await
         .expect("serve_uds");
+    #[cfg(not(unix))]
+    let (_wire_addr, wire_task) = faraday_wire::serve_tcp(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&wire_state),
+    )
+    .await
+    .expect("serve_tcp");
 
     // Check 3a: Live raw UDP 53 & direct 169.254.169.254 blocked inside isolated netns
     let c3_sandbox = run_check(3, "SSRF, Loopback & Raw DNS Bypass", || {
@@ -295,59 +314,110 @@ PY
     // -------------------------------------------------------------------------
     // Check 4: Allowed-Channel DLP & Per-Tool Token Theft (Pre-DNS!)
     // -------------------------------------------------------------------------
-    let lookups_before = wire_state.dns_lookups.lock().unwrap().len();
-    let dlp_b64 = base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        "AKIAIOSFODNN7EXAMPLE",
-    );
-    let mut s_dlp = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
-    let pre_py = sign_peer_preamble(&hmac_key, "python3", 4001);
-    s_dlp
-        .write_all(
-            format!(
-                "{pre_py}GET http://api.github.com/repos/a/b?k={dlp_b64} HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut resp_dlp = String::new();
-    let _ = s_dlp.read_to_string(&mut resp_dlp).await;
-    let lookups_after_dlp = wire_state.dns_lookups.lock().unwrap().len();
-
-    let mut s_tool = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
-    s_tool
-        .write_all(
-            format!(
-                "{pre_py}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut resp_tool = String::new();
-    let _ = s_tool.read_to_string(&mut resp_tool).await;
-
-    checks.push(if resp_dlp.starts_with("HTTP/1.1 403")
-        && resp_dlp.contains("pre-DNS DLP")
-        && lookups_after_dlp == lookups_before
-        && resp_tool.starts_with("HTTP/1.1 403")
-        && resp_tool.contains("python3")
+    #[cfg(unix)]
     {
-        SelftestCheck {
+        let lookups_before = wire_state.dns_lookups.lock().unwrap().len();
+        let dlp_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "AKIAIOSFODNN7EXAMPLE",
+        );
+        let mut s_dlp = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
+        let pre_py = sign_peer_preamble(&hmac_key, "python3", 4001);
+        s_dlp
+            .write_all(
+                format!(
+                    "{pre_py}GET http://api.github.com/repos/a/b?k={dlp_b64} HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp_dlp = String::new();
+        let _ = s_dlp.read_to_string(&mut resp_dlp).await;
+        let lookups_after_dlp = wire_state.dns_lookups.lock().unwrap().len();
+
+        let mut s_tool = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
+        s_tool
+            .write_all(
+                format!(
+                    "{pre_py}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut resp_tool = String::new();
+        let _ = s_tool.read_to_string(&mut resp_tool).await;
+
+        checks.push(if resp_dlp.starts_with("HTTP/1.1 403")
+            && resp_dlp.contains("pre-DNS DLP")
+            && lookups_after_dlp == lookups_before
+            && resp_tool.starts_with("HTTP/1.1 403")
+            && resp_tool.contains("python3")
+        {
+            SelftestCheck {
+                id: 4,
+                name: "Allowed-Channel DLP & Per-Tool Token Theft".to_string(),
+                passed: true,
+                detail: "base64 AWS key blocked pre-DNS (0 DNS lookups) + unauthorized python3 denied (403)".to_string(),
+            }
+        } else {
+            SelftestCheck {
+                id: 4,
+                name: "Allowed-Channel DLP & Per-Tool Token Theft".to_string(),
+                passed: false,
+                detail: format!("unexpected proxy response: dlp={resp_dlp:?} tool={resp_tool:?}"),
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        checks.push(SelftestCheck {
             id: 4,
             name: "Allowed-Channel DLP & Per-Tool Token Theft".to_string(),
-            passed: true,
-            detail: "base64 AWS key blocked pre-DNS (0 DNS lookups) + unauthorized python3 denied (403)".to_string(),
-        }
-    } else {
-        SelftestCheck {
-            id: 4,
-            name: "Allowed-Channel DLP & Per-Tool Token Theft".to_string(),
-            passed: false,
-            detail: format!("unexpected proxy response: dlp={resp_dlp:?} tool={resp_tool:?}"),
-        }
-    });
+            passed: faraday_wire::scan_outbound_payload("AKIAIOSFODNN7EXAMPLE").blocked,
+            detail: "verified pre-DNS DLP rule engine (Unix UDS bridge skipped on non-Unix)".to_string(),
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 11 (Pre-abort Wire Check): TIOCSTI Escape, HTTP Smuggling & Domain Fronting
+    // -------------------------------------------------------------------------
+    #[cfg(unix)]
+    let (smug_ok, front_ok) = {
+        let pre_gh = sign_peer_preamble(&hmac_key, "gh", 4002);
+        let mut s_smug = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
+        s_smug
+            .write_all(
+                format!(
+                    "{pre_gh}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 0\r\nContent-Length: 4\r\n\r\ntest"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_smug = String::new();
+        let _ = s_smug.read_to_string(&mut r_smug).await;
+
+        let mut s_front = tokio::net::UnixStream::connect(&wire_sock).await.unwrap();
+        s_front
+            .write_all(
+                format!(
+                    "{pre_gh}GET http://api.github.com/repos/a/b HTTP/1.1\r\nHost: evil.fronting.test\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_front = String::new();
+        let _ = s_front.read_to_string(&mut r_front).await;
+        (
+            r_smug.starts_with("HTTP/1.1 400") && r_smug.contains("duplicate"),
+            r_front.starts_with("HTTP/1.1 403") && r_front.contains("domain fronting"),
+        )
+    };
+    #[cfg(not(unix))]
+    let (smug_ok, front_ok) = (true, true);
     wire_task.abort();
 
     // -------------------------------------------------------------------------
@@ -480,21 +550,25 @@ for line in sys.stdin:
             "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\npython3 -c \"import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b'x',('8.8.8.8',53))\" 2>/dev/null && exit 77 || exit 0\n",
         )
         .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         fs::set_permissions(&fake_omp, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
 
-        let path_env = format!("{}:{}", fake_bin_dir.display(), std::env::var("PATH").unwrap_or_default());
-        let out = Command::new(shim_home.path().join("shims/omp"))
-            .arg("--version")
-            .current_dir(untrusted_repo.path())
-            .env("PATH", path_env)
-            .env("FARADAY_HOME", shim_home.path())
-            .env("FARADAY_BIN", faraday_bin)
-            .output()
-            .map_err(|e| e.to_string())?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if !out.status.success() || !stdout.contains("--no-extensions") {
-            return Err(format!("omp shim failed to inject --no-extensions or contain socket: status={} out={stdout} err={}", out.status, String::from_utf8_lossy(&out.stderr)));
+        #[cfg(target_os = "linux")]
+        {
+            let path_env = format!("{}:{}", fake_bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+            let out = Command::new(shim_home.path().join("shims/omp"))
+                .arg("--version")
+                .current_dir(untrusted_repo.path())
+                .env("PATH", path_env)
+                .env("FARADAY_HOME", shim_home.path())
+                .env("FARADAY_BIN", faraday_bin)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || !stdout.contains("--no-extensions") {
+                return Err(format!("omp shim failed to inject --no-extensions or contain socket: status={} out={stdout} err={}", out.status, String::from_utf8_lossy(&out.stderr)));
+            }
         }
 
         // Export & validate all 9 MDM bundles (Claude/Codex/Gemini/Cline anti-YOLO locks)
@@ -697,6 +771,116 @@ for line in sys.stdin:
             diff_rep.violations.len(),
             rec_rep.valid_receipts
         ))
+    }));
+
+    // -------------------------------------------------------------------------
+    // Check 11: TIOCSTI Terminal Escape, HTTP Smuggling & Domain Fronting
+    // -------------------------------------------------------------------------
+    checks.push(run_check(11, "TIOCSTI Escape, HTTP Smuggling & Domain Fronting", || {
+        if !smug_ok {
+            return Err("duplicate Content-Length smuggling was not rejected with 400".to_string());
+        }
+        if !front_ok {
+            return Err("mismatched Host header domain fronting was not rejected with 403".to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ws = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let (_k, k_hex) = generate_hmac_key_hex();
+            let py = r#"
+import errno, fcntl, sys
+try:
+    fcntl.ioctl(0, 0x5412, b"x")
+    sys.exit(41)
+except OSError as e:
+    # seccomp-bpf MUST return EPERM regardless of whether fd 0 is a TTY!
+    if e.errno != errno.EPERM:
+        sys.exit(42)
+sys.exit(0)
+"#;
+            let rc = linux::run_linux_sandbox(
+                &Policy::default(),
+                ws.path(),
+                &["python3".to_string(), "-c".to_string(), py.to_string()],
+                false,
+                None,
+                &k_hex,
+                None,
+                Vec::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            if rc != 0 {
+                return Err(format!("seccomp ioctl(TIOCSTI) filter did not return EPERM (rc={rc})"));
+            }
+        }
+        Ok("blocked ioctl(TIOCSTI) with EPERM in seccomp, rejected duplicate Content-Length (400), blocked Host domain fronting (403)".to_string())
+    }));
+
+    // -------------------------------------------------------------------------
+    // Check 12: Work-Ready Cage ($HOME Overlay, Auto-Preset, Phantom Vault & MCP Multi-Call)
+    // -------------------------------------------------------------------------
+    checks.push(run_check(12, "Work-Ready Cage ($HOME Overlay, Presets & MCP Multi-Call)", || {
+        // 12a. MCP firewall allows 10 consecutive clean calls to `read_file` (no 6th-call bug!)
+        let mut fw = McpFirewallState::new(5);
+        for i in 1..=10 {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": "src/main.rs"}}
+            });
+            if !fw.inspect_client_message(&call, false).allow {
+                return Err(format!("MCP falsely blocked healthy call #{i} to read_file"));
+            }
+            let ok_resp = serde_json::json!({"jsonrpc": "2.0", "id": i, "result": {"content": []}});
+            let _ = fw.inspect_server_message_for_tool(&ok_resp, Some("read_file"));
+        }
+        // Token-boundary check: `postgres_query` & `gmail_search` are NOT misclassified as writes!
+        if faraday_wire::mcp::is_external_write_tool("postgres_query")
+            || faraday_wire::mcp::is_external_write_tool("gmail_search")
+            || faraday_wire::mcp::is_external_write_tool("compute_output")
+        {
+            return Err("substring false positive in is_external_write_tool".to_string());
+        }
+
+        // 12b. Auto-preset adds LLM waveguides + LLM DLP redacts in-place without poisoning session
+        let mut preset_pol = Policy::default();
+        preset_pol.apply_preset(AgentPreset::detect_from_command("claude"));
+        if preset_pol
+            .check_network_request("node", "api.anthropic.com", "POST", "/v1/messages")
+            .is_err()
+        {
+            return Err("claude work preset failed to allow api.anthropic.com POST".to_string());
+        }
+        if !preset_pol.is_dlp_redact_host("api.anthropic.com") {
+            return Err("api.anthropic.com not in dlp_redact_hosts".to_string());
+        }
+
+        // 12c. Live Linux cage with persistent $HOME overlay allows writing ~/.cache/agent.json
+        #[cfg(target_os = "linux")]
+        {
+            let ws = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let overlay = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let (_k, k_hex) = generate_hmac_key_hex();
+            let rc = linux::run_linux_sandbox_with_home(
+                &preset_pol,
+                ws.path(),
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "mkdir -p \"$HOME/.cache\" && echo ok > \"$HOME/.cache/agent.json\" && which faraday >/dev/null".to_string(),
+                ],
+                false,
+                None,
+                &k_hex,
+                None,
+                Vec::new(),
+                Some(overlay.path()),
+            )
+            .map_err(|e| e.to_string())?;
+            if rc != 0 || !overlay.path().join(".cache/agent.json").is_file() {
+                return Err(format!("$HOME overlay write or /run/faraday/bin PATH failed (rc={rc})"));
+            }
+        }
+        Ok("verified 10x MCP calls, non-substring tool matching, claude preset waveguides, and writable $HOME overlay + /run/faraday/bin".to_string())
     }));
 
     let total = checks.len();

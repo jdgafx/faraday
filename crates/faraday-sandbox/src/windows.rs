@@ -127,6 +127,89 @@ pub fn probe_and_verify_sbx(sbx_bin: &str) -> Result<(u64, u64, u64)> {
     check_sbx_version(&text)
 }
 
+/// Probe the live Windows host for WSL2, CNCF OpenShell MXC (Win11 24H2 build 26100+),
+/// Hyper-V / Windows Sandbox, and Docker `sbx >= v0.55.0`.
+pub fn probe_windows_environment() -> BackendProbe {
+    let wsl2_available = Command::new("wsl.exe")
+        .args(["--status"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let openshell_available = Command::new("openshell.exe")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let win11_build = Command::new("cmd.exe")
+        .args(["/C", "ver"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            s.split('.')
+                .filter_map(|p| p.trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok())
+                .find(|&n| n >= 19000)
+        });
+    let hyperv_or_sandbox_available = std::path::Path::new(r"C:\Windows\System32\WindowsSandbox.exe").exists();
+    let docker_sbx_version = Command::new("sbx.exe")
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        });
+    BackendProbe {
+        wsl2_available,
+        win11_build,
+        openshell_available,
+        hyperv_or_sandbox_available,
+        docker_sbx_version,
+    }
+}
+
+/// Execute `command` on Windows by delegating to the strongest available isolation backend
+/// (`WSL2`, `OpenShell MXC`, `Docker sbx >= v0.55.0`), failing closed (exit 103) if none exist.
+#[cfg(target_os = "windows")]
+pub fn run_windows_sandbox(
+    workspace_root: &std::path::Path,
+    command: &[String],
+) -> Result<i32> {
+    if command.is_empty() {
+        return Err(FaradayError::fail_closed("no command specified"));
+    }
+    let probe = probe_windows_environment();
+    let backend = select_windows_backend(&probe)?;
+    let mut cmd = match backend {
+        WindowsBackend::Wsl2 => {
+            let mut c = Command::new("wsl.exe");
+            c.arg("--cd").arg(workspace_root).arg("--").arg("faraday").arg("run").arg("--").args(command);
+            c
+        }
+        WindowsBackend::OpenShellMxc => {
+            let mut c = Command::new("openshell.exe");
+            c.arg("run").arg("--workdir").arg(workspace_root).arg("--").args(command);
+            c
+        }
+        WindowsBackend::DockerSbx => {
+            let mut c = Command::new("sbx.exe");
+            c.arg("run").arg("--workdir").arg(workspace_root).arg("--").args(command);
+            c
+        }
+        WindowsBackend::HyperVWindowsSandbox => {
+            return Err(FaradayError::fail_closed(
+                "Hyper-V Windows Sandbox requires an interactive .wsb session; install WSL2 or Docker sbx >= v0.55.0 for headless CLI delegation",
+            ));
+        }
+    };
+    let status = cmd
+        .status()
+        .map_err(|e| FaradayError::fail_closed(format!("failed to exec Windows backend {backend:?}: {e}")))?;
+    Ok(status.code().unwrap_or(faraday_core::EXIT_FAIL_CLOSED))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

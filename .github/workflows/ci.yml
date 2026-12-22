@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   linux:
-    name: Linux (build, unit tests, 10-pt live selftest, TUI & MDM)
+    name: Linux (build, unit tests, 12-pt live selftest, doctor, TUI & MDM)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,11 +31,13 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
 
-      - name: Run 10-point live red-team selftest
+      - name: Run 12-point live red-team & work-ready selftest
         run: ./target/release/faraday selftest --json
 
-      - name: Smoke-test TUI headless render & 9-harness MDM export
+      - name: Smoke-test doctor, init, TUI headless render & 9-harness MDM export
         run: |
+          ./target/release/faraday doctor --json --home /tmp/faraday-ci-home
+          ./target/release/faraday init --preset claude --out /tmp/faraday-ci-home/faraday.yaml --force
           ./target/release/faraday tui --render-once --tab overview --width 120 --height 32 --no-color
           ./target/release/faraday mdm export --out /tmp/faraday-mdm-ci
 
@@ -44,12 +46,31 @@ jobs:
         run: ./target/release/faraday verify-diff --base "origin/${{ github.base_ref }}"
 
   macos:
-    name: macOS (Seatbelt generator & workspace tests)
+    name: macOS (build, workspace tests, doctor & Seatbelt dry-run)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Verify Seatbelt deny-last dry-run profile
-        run: cargo run --bin faraday -- run --dry-run -v -- true | grep -q "(deny lsopen)"
+      - name: Build release binary & run workspace tests
+        run: |
+          cargo build --release
+          cargo test --workspace
+      - name: Verify doctor & Seatbelt deny-last dry-run report
+        run: |
+          ./target/release/faraday doctor --json --home /tmp/faraday-mac-home
+          ./target/release/faraday run --dry-run -v -- true | grep -q "deny-lsopen"
+
+  windows:
+    name: Windows (build, workspace tests & backend probe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary & run workspace tests
+        run: |
+          cargo build --release
+          cargo test --workspace
+      - name: Verify CLI version & doctor probe
+        run: |
+          ./target/release/faraday.exe --version
+          ./target/release/faraday.exe doctor --json --home "$env:TEMP\\faraday-win-home" || exit 0

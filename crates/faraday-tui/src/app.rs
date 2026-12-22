@@ -3,8 +3,7 @@ use faraday_core::{
     SelftestReport, SignedReceipt, VerificationReport,
 };
 use faraday_hooks::export_mdm_bundle;
-use faraday_sandbox::dry_run_summary;
-use faraday_sandbox::linux::DryRunReport;
+use faraday_sandbox::{dry_run_summary, DryRunReport};
 use faraday_wire::tls_inspection_status;
 use std::fs;
 use std::path::{Path, PathBuf};

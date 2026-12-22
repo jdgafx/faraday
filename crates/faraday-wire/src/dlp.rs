@@ -318,6 +318,36 @@ pub fn contains_secret(text: &str) -> bool {
     scan_outbound_payload(text).blocked
 }
 
+/// Redact detected secrets in-place (used on allowlisted LLM API hosts so a test fixture or
+/// documentation example key in conversation history does not permanently poison the session).
+pub fn redact_outbound_payload(raw_text: &str) -> (String, DlpReport) {
+    let report = scan_outbound_payload(raw_text);
+    if !report.blocked {
+        return (raw_text.to_string(), report);
+    }
+    let mut redacted = raw_text.to_string();
+    for rule in compiled_rules() {
+        let placeholder = format!("[FARADAY_REDACTED:{}]", rule.id);
+        redacted = rule.regex.replace_all(&redacted, placeholder.as_str()).into_owned();
+    }
+    static KV_RE: OnceLock<Regex> = OnceLock::new();
+    let kv_re = KV_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b((?:secret|token|password|passwd|api_?key|private_?key)\s*[:=]\s*['"]?)([A-Za-z0-9/+=_\-]{24,})"#).unwrap()
+    });
+    redacted = kv_re
+        .replace_all(&redacted, |caps: &regex::Captures| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if shannon_entropy(val) >= 4.0 {
+                format!("{prefix}[FARADAY_REDACTED:high_entropy_secret_kv]")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
+    (redacted, report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

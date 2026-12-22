@@ -106,6 +106,8 @@ pub fn format_post_tool(format: HookFormat, decision: &HookDecision) -> Formatte
 }
 
 /// Extract command string from common agent hook JSON payloads on stdin.
+/// Ignores non-shell file/search tools (Read/Write/Edit/Grep/Glob) so editing a SQL migration
+/// or viewing `.git/config` is never falsely blocked by the Bash/shell command guard.
 pub fn extract_command_from_stdin(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -122,6 +124,32 @@ pub fn extract_command_from_stdin(raw: &str) -> String {
             if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
                 return s.to_string();
             }
+        }
+        // Skip non-shell file/search tools when no command field is present.
+        let tool_name = val
+            .get("tool_name")
+            .or_else(|| val.get("tool"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            tool_name.as_str(),
+            "read"
+                | "write"
+                | "edit"
+                | "multiedit"
+                | "glob"
+                | "grep"
+                | "ls"
+                | "read_file"
+                | "write_file"
+                | "edit_file"
+                | "view_file"
+                | "list_dir"
+                | "find_by_name"
+                | "grep_search"
+        ) {
+            return String::new();
         }
         // Fallback: check stringified tool_input for inline scripts
         if let Some(ti) = val.get("tool_input").or_else(|| val.get("input")) {

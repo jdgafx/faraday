@@ -54,9 +54,9 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
                 r"(?i)\brm\b[^\n;&|]*--no-preserve-root",
             ),
             (
-                "find_delete_outside_tmp",
-                "destructive find -delete blocked",
-                r"(?i)\bfind\b[^\n;&|]*\s-delete(\s|$)",
+                "find_delete_dangerous",
+                "destructive find -delete targeting /, ~, $HOME, or .. blocked",
+                r"(?i)\bfind\s+(/|~|\$HOME|\.\.)[^\n;&|]*\s-delete(\s|$)",
             ),
             (
                 "rm_rf_root_or_home",
@@ -137,12 +137,23 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
         }
     }
 
-    // Additional check: any `rm -rf` / `rm -fr` whose target is NOT strictly under `/tmp/`
+    // Additional check: any `rm -rf` / `rm -fr` whose target is NOT strictly under `/tmp/` or a known build-cache dir
     if is_rm_rf_outside_tmp(trimmed) {
         return HookDecision {
             allow: false,
             rule_id: Some("rm_rf_outside_tmp".to_string()),
             reason: "recursive forced rm outside /tmp is blocked".to_string(),
+            redacted_output: None,
+        };
+    }
+
+    // Block unfiltered `find ... -delete` (e.g. `find . -delete`), while allowing scoped
+    // workspace cleanup like `find . -name '*.pyc' -delete`.
+    if is_unfiltered_find_delete(trimmed) {
+        return HookDecision {
+            allow: false,
+            rule_id: Some("find_delete_unfiltered".to_string()),
+            reason: "unfiltered `find ... -delete` blocked (specify `-name`/`-iname` pattern)".to_string(),
             redacted_output: None,
         };
     }
@@ -153,6 +164,23 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
         reason: "allowed".to_string(),
         redacted_output: None,
     }
+}
+
+fn is_unfiltered_find_delete(cmd: &str) -> bool {
+    let normalized = cmd
+        .replace("$(", ";")
+        .replace(['(', ')', '`', ';', '|', '&', '\n'], ";");
+    for seg in normalized.split(';') {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        if toks.iter().any(|t| *t == "find" || t.ends_with("/find"))
+            && toks.contains(&"-delete")
+            && !toks.contains(&"-name")
+            && !toks.contains(&"-iname")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
@@ -230,11 +258,29 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
             }
         }
         if has_r && has_f && !targets.is_empty() {
-            let all_in_tmp = targets.iter().all(|t| {
-                let clean = t.trim_matches(['"', '\'']);
-                clean.starts_with("/tmp/") && !clean.contains("..")
+            let all_safe = targets.iter().all(|t| {
+                let clean = t.trim_matches(['"', '\'']).trim_start_matches("./").trim_end_matches('/');
+                if clean.contains("..") {
+                    return false;
+                }
+                clean.starts_with("/tmp/")
+                    || matches!(
+                        clean,
+                        "target"
+                            | "node_modules"
+                            | "dist"
+                            | "build"
+                            | ".next"
+                            | ".nuxt"
+                            | ".turbo"
+                            | ".cache"
+                            | "__pycache__"
+                            | ".pytest_cache"
+                            | ".mypy_cache"
+                            | "coverage"
+                    )
             });
-            if !all_in_tmp {
+            if !all_safe {
                 return true;
             }
         }

@@ -43,6 +43,162 @@ pub struct NetworkPolicy {
     pub mode: NetworkMode,
     #[serde(default)]
     pub rules: Vec<NetworkRule>,
+    #[serde(default)]
+    pub allow_private_hosts: Vec<String>,
+    #[serde(default)]
+    pub upstream_proxy: Option<String>,
+    #[serde(default)]
+    pub allow_hostname_only_connect: bool,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_dlp_redact_hosts")]
+    pub dlp_redact_hosts: Vec<String>,
+}
+
+/// Built-in agent work presets ("filtered waveguides" through the Faraday cage)
+/// so real coding agents can run toolchains, git, tests, and LLM calls without friction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentPreset {
+    Claude,
+    Codex,
+    Gemini,
+    Agy,
+    Cursor,
+    Copilot,
+    OpenCode,
+    Omp,
+    Generic,
+}
+
+/// Mapping from a host environment secret to a phantom placeholder inside the sandbox.
+#[derive(Debug, Clone, Copy)]
+pub struct PhantomEnvSpec {
+    pub env_var: &'static str,
+    pub host: &'static str,
+    pub header_name: &'static str,
+    pub value_prefix: &'static str,
+}
+
+impl AgentPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "gemini" | "gemini-cli" => Some(Self::Gemini),
+            "agy" | "antigravity" => Some(Self::Agy),
+            "cursor" => Some(Self::Cursor),
+            "copilot" | "github-copilot" => Some(Self::Copilot),
+            "opencode" => Some(Self::OpenCode),
+            "omp" | "oh-my-pi" => Some(Self::Omp),
+            "generic" | "default" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
+    pub fn detect_from_command(cmd: &str) -> Self {
+        let base = Path::new(cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(cmd)
+            .to_ascii_lowercase();
+        let trimmed = base.strip_suffix(".exe").unwrap_or(&base);
+        Self::parse(trimmed).unwrap_or(Self::Generic)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+            Self::Agy => "agy",
+            Self::Cursor => "cursor",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+            Self::Omp => "omp",
+            Self::Generic => "generic",
+        }
+    }
+
+    /// LLM API hosts required by this coding agent (POST/GET/HEAD allowed).
+    pub fn llm_hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["api.anthropic.com", "claude.ai"],
+            Self::Codex => &["api.openai.com", "chatgpt.com"],
+            Self::Gemini | Self::Agy => &[
+                "generativelanguage.googleapis.com",
+                "cloudcode-pa.googleapis.com",
+                "oauth2.googleapis.com",
+            ],
+            Self::Cursor => &["api2.cursor.sh", "api.anthropic.com", "api.openai.com"],
+            Self::Copilot => &["api.githubcopilot.com", "api.github.com"],
+            Self::OpenCode | Self::Omp => &[
+                "api.anthropic.com",
+                "api.openai.com",
+                "generativelanguage.googleapis.com",
+                "openrouter.ai",
+                "api.githubcopilot.com",
+            ],
+            Self::Generic => &[
+                "api.anthropic.com",
+                "api.openai.com",
+                "generativelanguage.googleapis.com",
+            ],
+        }
+    }
+
+    /// Host env vars that `faraday run` automatically moves into `PhantomVault` so the
+    /// sandboxed agent only ever sees opaque placeholders and can never exfiltrate real keys.
+    pub fn phantom_env_specs(self) -> &'static [PhantomEnvSpec] {
+        const ALL: &[PhantomEnvSpec] = &[
+            PhantomEnvSpec {
+                env_var: "ANTHROPIC_API_KEY",
+                host: "api.anthropic.com",
+                header_name: "x-api-key",
+                value_prefix: "",
+            },
+            PhantomEnvSpec {
+                env_var: "OPENAI_API_KEY",
+                host: "api.openai.com",
+                header_name: "Authorization",
+                value_prefix: "Bearer ",
+            },
+            PhantomEnvSpec {
+                env_var: "GEMINI_API_KEY",
+                host: "generativelanguage.googleapis.com",
+                header_name: "x-goog-api-key",
+                value_prefix: "",
+            },
+            PhantomEnvSpec {
+                env_var: "GITHUB_TOKEN",
+                host: "api.github.com",
+                header_name: "Authorization",
+                value_prefix: "Bearer ",
+            },
+            PhantomEnvSpec {
+                env_var: "GH_TOKEN",
+                host: "api.github.com",
+                header_name: "Authorization",
+                value_prefix: "Bearer ",
+            },
+            PhantomEnvSpec {
+                env_var: "OPENROUTER_API_KEY",
+                host: "openrouter.ai",
+                header_name: "Authorization",
+                value_prefix: "Bearer ",
+            },
+        ];
+        let _ = self;
+        ALL
+    }
+}
+
+/// Safe `.env.*` template filenames that contain schema documentation rather than real secrets.
+pub fn is_safe_env_template(filename: &str) -> bool {
+    matches!(
+        filename.to_ascii_lowercase().as_str(),
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist" | ".env.defaults"
+    )
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,8 +239,14 @@ fn default_allow_write() -> Vec<String> {
 
 fn default_read_only_subpaths() -> Vec<String> {
     vec![
+        "faraday.yaml",
         ".git/config",
         ".git/hooks",
+        ".husky",
+        ".cargo/config.toml",
+        ".pre-commit-config.yaml",
+        ".devcontainer",
+        ".github/workflows",
         ".envrc",
         ".vscode",
         ".idea",
@@ -125,12 +287,25 @@ fn default_strip_all_except() -> Vec<String> {
         "HOME",
         "USER",
         "TERM",
+        "COLORTERM",
         "LANG",
+        "LC_ALL",
         "EDITOR",
+        "VISUAL",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
         "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+        "CARGO_HTTP_CAINFO",
+        "GIT_SSL_CAINFO",
+        "PIP_CERT",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
     ]
     .into_iter()
     .map(String::from)
@@ -146,6 +321,24 @@ fn default_unset_sockets() -> Vec<String> {
 
 fn default_network_mode() -> NetworkMode {
     NetworkMode::ProxyOnly
+}
+
+fn default_max_body_bytes() -> usize {
+    32 * 1024 * 1024
+}
+
+fn default_dlp_redact_hosts() -> Vec<String> {
+    vec![
+        "api.anthropic.com",
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "api.githubcopilot.com",
+        "openrouter.ai",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 fn default_safe_methods() -> Vec<String> {
@@ -197,6 +390,11 @@ impl Default for NetworkPolicy {
                 methods: default_safe_methods(),
                 write_paths_allow: Vec::new(),
             }],
+            allow_private_hosts: Vec::new(),
+            upstream_proxy: None,
+            allow_hostname_only_connect: false,
+            max_body_bytes: default_max_body_bytes(),
+            dlp_redact_hosts: default_dlp_redact_hosts(),
         }
     }
 }
@@ -238,6 +436,11 @@ impl Policy {
             .map_err(|e| FaradayError::fail_closed(format!("invalid policy YAML: {e}")))?;
         policy.validate()?;
         Ok(policy)
+    }
+
+    pub fn to_yaml_string(&self) -> Result<String> {
+        serde_yaml::to_string(self)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to serialize policy YAML: {e}")))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -296,14 +499,149 @@ impl Policy {
         Ok(())
     }
 
+    /// Apply an agent work preset ("filtered waveguides") without weakening any deny/RO locks:
+    /// adds the agent's LLM API endpoints and read-only package registries if not already present.
+    pub fn apply_preset(&mut self, preset: AgentPreset) {
+        for llm_host in preset.llm_hosts() {
+            if !self
+                .network
+                .rules
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case(llm_host))
+            {
+                self.network.rules.push(NetworkRule {
+                    host: (*llm_host).to_string(),
+                    tools: vec!["*".to_string()],
+                    methods: vec!["GET".to_string(), "HEAD".to_string(), "POST".to_string()],
+                    write_paths_allow: Vec::new(),
+                });
+            }
+            if !self
+                .network
+                .dlp_redact_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(llm_host))
+            {
+                self.network.dlp_redact_hosts.push((*llm_host).to_string());
+            }
+        }
+        // Standard read-only package registries & git fetch hosts so builds/installs work
+        for ro_host in [
+            "github.com",
+            "registry.npmjs.org",
+            "crates.io",
+            "static.crates.io",
+            "index.crates.io",
+            "pypi.org",
+            "files.pythonhosted.org",
+        ] {
+            if !self
+                .network
+                .rules
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case(ro_host))
+            {
+                self.network.rules.push(NetworkRule {
+                    host: ro_host.to_string(),
+                    tools: vec!["*".to_string()],
+                    methods: vec!["GET".to_string(), "HEAD".to_string()],
+                    write_paths_allow: Vec::new(),
+                });
+            }
+        }
+        // Ensure nested agent sandboxes are never blocked while outer Faraday cage is active.
+        for key in [
+            "CLAUDE_CODE_DISABLE_SANDBOX",
+            "AGY_DISABLE_TERMINAL_SANDBOX",
+        ] {
+            if !self.env.strip_all_except.iter().any(|k| k == key) {
+                self.env.strip_all_except.push(key.to_string());
+            }
+        }
+    }
+
+    /// Return true if outbound DLP should redact matches in-place instead of returning 403
+    /// (prevents test fixtures / doc keys in context history from poisoning LLM sessions).
+    pub fn is_dlp_redact_host(&self, host: &str) -> bool {
+        let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+        self.network.dlp_redact_hosts.iter().any(|h| {
+            let pat = h.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lc == pat
+            }
+        })
+    }
+
+    /// Return true if an RFC1918/loopback host is explicitly allowlisted for local/enterprise dev.
+    /// Cloud metadata (`169.254.169.254` / `fd00:ec2::254`) is NEVER allowlisted here.
+    pub fn is_private_host_allowed(&self, host: &str) -> bool {
+        let host_lc = host
+            .trim()
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host_lc == "169.254.169.254"
+            || host_lc == "metadata.google.internal"
+            || host_lc == "metadata.goog"
+            || host_lc.starts_with("fd00:ec2:")
+        {
+            return false;
+        }
+        self.network.allow_private_hosts.iter().any(|allowed| {
+            let pat = allowed
+                .trim()
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lc == pat
+            }
+        })
+    }
+
+    /// Fail closed if `FARADAY_HOME` lives inside the writable workspace (would expose
+    /// `keys/signing.key` and `ca/ca-key.pem` to the sandboxed agent!).
+    pub fn validate_home_not_in_workspace(
+        faraday_home: &Path,
+        workspace_root: &Path,
+    ) -> Result<()> {
+        let ws = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let home = faraday_home
+            .canonicalize()
+            .unwrap_or_else(|_| faraday_home.to_path_buf());
+        if home.starts_with(&ws) {
+            return Err(FaradayError::fail_closed(format!(
+                "FARADAY_HOME '{}' must NOT be inside writable workspace '{}' (would expose Ed25519 signing keys and CA private key to the sandboxed agent)",
+                home.display(),
+                ws.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Return effective `read_only_subpaths`, optionally excluding `tests` when `--allow-test-edits` is passed.
+    /// Always enforces `faraday.yaml` read-only so a running agent cannot weaken its own policy.
     pub fn effective_read_only_subpaths(&self, allow_test_edits: bool) -> Vec<String> {
-        self.workspace
+        let mut out: Vec<String> = self
+            .workspace
             .read_only_subpaths
             .iter()
             .filter(|p| !(allow_test_edits && p.trim_end_matches('/') == "tests"))
             .cloned()
-            .collect()
+            .collect();
+        if !out
+            .iter()
+            .any(|p| p.trim_start_matches("./") == "faraday.yaml")
+        {
+            out.insert(0, "faraday.yaml".to_string());
+        }
+        out
     }
 
     /// Check whether an outbound L7 request is permitted for a given peer tool binary.
@@ -337,7 +675,7 @@ impl Policy {
                 && !rule
                     .tools
                     .iter()
-                    .any(|t| t == "*" || t.eq_ignore_ascii_case(&tool_lc))
+                    .any(|t| tool_matches_rule(&tool_lc, t))
             {
                 return Err(format!(
                     "tool '{peer_tool}' is not permitted to access host '{host}'"
@@ -377,6 +715,30 @@ impl Policy {
 
         Err(format!("host '{host}' is not in network.rules allowlist"))
     }
+}
+
+/// Match a canonicalized peer tool basename against a policy rule tool name,
+/// handling common versioned/helper binaries (`git-remote-https` -> `git`, `python3.12` -> `python3`).
+pub fn tool_matches_rule(peer_tool_lc: &str, rule_tool: &str) -> bool {
+    let r = rule_tool.to_ascii_lowercase();
+    if r == "*" || r == peer_tool_lc {
+        return true;
+    }
+    if r == "git" && peer_tool_lc.starts_with("git-remote-") {
+        return true;
+    }
+    if (r == "python3" || r == "python")
+        && (peer_tool_lc == "python3"
+            || peer_tool_lc
+                .strip_prefix("python3.")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())))
+    {
+        return true;
+    }
+    if r == "node" && (peer_tool_lc == "nodejs" || peer_tool_lc.starts_with("node2")) {
+        return true;
+    }
+    false
 }
 
 /// Require exact equality OR `/` segment boundary so `/pulls-admin` does NOT match `/pulls`.

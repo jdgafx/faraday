@@ -5,7 +5,10 @@ pub mod stats;
 pub mod telemetry;
 
 pub use error::{FaradayError, Result, EXIT_FAIL_CLOSED};
-pub use policy::{resolve_faraday_home, NetworkMode, NetworkRule, Policy};
+pub use policy::{
+    is_safe_env_template, resolve_faraday_home, AgentPreset, NetworkMode, NetworkRule,
+    PhantomEnvSpec, Policy,
+};
 pub use receipt::{
     append_receipt, load_or_create_signing_key, sha256_hex, sign_receipt, verify_receipt,
     verify_receipt_file, SignedReceipt, VerificationReport,

@@ -1,7 +1,8 @@
 use faraday_core::{FaradayError, Result};
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::io::AsRawFd;
 
 /// Human-TTY approval gate (`faraday approve`).
 /// Opens `/dev/tty` directly and verifies `isatty(fd) == 1` so a backgrounded or piped
@@ -9,6 +10,7 @@ use std::os::unix::io::AsRawFd;
 pub fn request_tty_approval(action: &str, risk: &str) -> Result<bool> {
     #[cfg(unix)]
     {
+        use std::os::unix::io::AsRawFd;
         let tty_file = OpenOptions::new()
             .read(true)
             .write(true)

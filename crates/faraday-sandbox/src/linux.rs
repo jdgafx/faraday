@@ -1,4 +1,7 @@
-use faraday_core::{FaradayError, NetworkMode, Policy, Result, EXIT_FAIL_CLOSED};
+use crate::DryRunReport;
+use faraday_core::{
+    is_safe_env_template, FaradayError, NetworkMode, Policy, Result, EXIT_FAIL_CLOSED,
+};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -37,23 +40,35 @@ pub struct InnerSpec {
     pub enforce_landlock: bool,
     pub enforce_seccomp: bool,
     pub extra_env: Vec<(String, String)>,
+    #[serde(default)]
+    pub extra_ro_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub extra_rw_paths: Vec<PathBuf>,
 }
 
-/// Summary printed by `faraday run --dry-run -v`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DryRunReport {
-    pub backend: String,
-    pub bwrap_path: String,
-    pub workspace_root: String,
-    pub namespaces: Vec<String>,
-    pub landlock_abi: Option<i32>,
-    pub seccomp_blocked_syscalls: Vec<String>,
-    pub read_only_subpaths: Vec<String>,
-    pub masked_secret_files: Vec<String>,
-    pub stripped_env_allowlist: Vec<String>,
-    pub unset_sockets: Vec<String>,
-    pub network_mode: String,
-    pub pid_limit_note: String,
+/// RAII guard that ignores `SIGINT`/`SIGQUIT` in the parent while the sandboxed child owns
+/// the foreground terminal (so `Ctrl-C` interrupts the agent instead of killing Faraday and
+/// skipping `StubGuard` cleanup).
+struct SignalIgnoreGuard {
+    old_int: libc::sighandler_t,
+    old_quit: libc::sighandler_t,
+}
+
+impl SignalIgnoreGuard {
+    fn install() -> Self {
+        let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let old_quit = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
+        Self { old_int, old_quit }
+    }
+}
+
+impl Drop for SignalIgnoreGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::signal(libc::SIGINT, self.old_int);
+            libc::signal(libc::SIGQUIT, self.old_quit);
+        }
+    }
 }
 
 /// Tracks empty stub files/dirs temporarily created on the host so `bwrap --ro-bind`
@@ -95,6 +110,8 @@ pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "setns",
     "bpf",
     "kexec_load",
+    "ioctl(TIOCSTI)",
+    "ioctl(TIOCLINUX)",
 ];
 
 /// Locate `bwrap` binary in PATH or standard system dirs. Fail closed if missing.
@@ -220,7 +237,10 @@ fn walk_repo(root: &Path, dir: &Path, globset: &GlobSet, out: &mut Vec<PathBuf>)
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(name_str.as_ref(), "target" | "node_modules") {
+        if matches!(
+            name_str.as_ref(),
+            "target" | "node_modules" | ".venv" | "venv" | "vendor"
+        ) {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
@@ -233,7 +253,10 @@ fn walk_repo(root: &Path, dir: &Path, globset: &GlobSet, out: &mut Vec<PathBuf>)
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if globset.is_match(rel) && (ft.is_file() || ft.is_symlink()) {
+        if globset.is_match(rel)
+            && (ft.is_file() || ft.is_symlink())
+            && !is_safe_env_template(&name_str)
+        {
             out.push(path);
         } else if ft.is_dir() {
             walk_repo(root, &path, globset, out);
@@ -287,10 +310,102 @@ pub fn build_dry_run_report(
     })
 }
 
-/// Execute `command` inside the full outer-process Linux Faraday sandbox:
-/// `bwrap` (mount/pid/net/ipc/uts namespaces + intra-repo RO & 0000 masks)
-/// -> `_exec-inner` (ephemeral loopback `_net-bridge` + HMAC peer-PID attribution)
-/// -> `_exec-agent` (env scrub + rlimit + Landlock + `seccomp-bpf` + `execvp`).
+/// Discover standard read-only toolchain directories on the host (`/nix`, `~/.local/bin`,
+/// `~/.cargo/bin`, `~/.rustup`, `~/.nvm`, `~/.bun`, etc.) plus the resolved parent directory
+/// of the target agent binary so real agents & compilers can execute inside the cage.
+fn discover_ro_toolchains(
+    home_dir: &Path,
+    workspace_root: &Path,
+    command: &[String],
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_if_exists = |p: PathBuf| {
+        if p.is_dir() && p != home_dir && !p.starts_with(workspace_root) && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    push_if_exists(PathBuf::from("/nix"));
+    for rel in [
+        ".local/bin",
+        ".local/share/mise",
+        ".cargo/bin",
+        ".rustup",
+        ".nvm",
+        ".pyenv",
+        ".bun",
+        ".volta",
+        ".asdf",
+        ".npm-global",
+        "go/bin",
+    ] {
+        push_if_exists(home_dir.join(rel));
+    }
+
+    if let Some(cmd0) = command.first() {
+        let resolved = if cmd0.contains('/') {
+            Some(PathBuf::from(cmd0))
+        } else if let Some(path_var) = std::env::var_os("PATH") {
+            std::env::split_paths(&path_var)
+                .map(|d| d.join(cmd0))
+                .find(|p| p.is_file())
+        } else {
+            None
+        };
+        if let Some(bin_path) = resolved {
+            for candidate in [Some(bin_path.clone()), bin_path.canonicalize().ok()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(parent) = candidate.parent() {
+                    if !matches!(
+                        parent.to_str(),
+                        Some("/usr/bin" | "/bin" | "/sbin" | "/usr/sbin" | "/usr/local/bin")
+                    ) {
+                        push_if_exists(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// If `workspace_root` is a git worktree (`.git` is a regular file with `gitdir: ...`),
+/// return `(gitdir, commondir)` so git operations work inside the cage while keeping
+/// `<commondir>/config` and `<commondir>/hooks` read-only.
+fn discover_git_worktree_dirs(workspace_root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let dot_git = workspace_root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_str = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let gitdir = {
+        let p = PathBuf::from(gitdir_str);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        }
+    };
+    let gitdir = gitdir.canonicalize().ok()?;
+    let commondir = fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|c| {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let p = PathBuf::from(trimmed);
+                let joined = if p.is_absolute() { p } else { gitdir.join(p) };
+                joined.canonicalize().ok()
+            }
+        });
+    Some((gitdir, commondir))
+}
+
+/// Execute `command` inside the full outer-process Linux Faraday sandbox.
 pub fn run_linux_sandbox(
     policy: &Policy,
     workspace_root: &Path,
@@ -300,6 +415,34 @@ pub fn run_linux_sandbox(
     bridge_hmac_key_hex: &str,
     ssl_cert_file: Option<&Path>,
     extra_env: Vec<(String, String)>,
+) -> Result<i32> {
+    run_linux_sandbox_with_home(
+        policy,
+        workspace_root,
+        command,
+        allow_test_edits,
+        wire_sock_path,
+        bridge_hmac_key_hex,
+        ssl_cert_file,
+        extra_env,
+        None,
+    )
+}
+
+/// Full Linux sandbox launcher supporting an optional persistent per-agent `$HOME` overlay
+/// (stored under `FARADAY_HOME/homes/<preset>`) so agents keep caches/settings cleanly without
+/// ever seeing real host `~/.ssh`, `~/.aws`, `~/.config/gcloud`, or `~/.kube`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_linux_sandbox_with_home(
+    policy: &Policy,
+    workspace_root: &Path,
+    command: &[String],
+    allow_test_edits: bool,
+    wire_sock_path: Option<&Path>,
+    bridge_hmac_key_hex: &str,
+    ssl_cert_file: Option<&Path>,
+    extra_env: Vec<(String, String)>,
+    sandbox_home_overlay: Option<&Path>,
 ) -> Result<i32> {
     if command.is_empty() {
         return Err(FaradayError::fail_closed("no command specified"));
@@ -314,6 +457,25 @@ pub fn run_linux_sandbox(
     let home_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
+
+    if let Some(overlay) = sandbox_home_overlay {
+        fs::create_dir_all(overlay).map_err(|e| {
+            FaradayError::fail_closed(format!(
+                "failed to create sandbox home overlay '{}': {e}",
+                overlay.display()
+            ))
+        })?;
+    }
+
+    let ro_toolchains = discover_ro_toolchains(&home_dir, workspace_root, command);
+    let worktree_dirs = discover_git_worktree_dirs(workspace_root);
+    let mut extra_rw_paths: Vec<PathBuf> = vec![home_dir.clone()];
+    if let Some((ref gd, ref cd)) = worktree_dirs {
+        extra_rw_paths.push(gd.clone());
+        if let Some(c) = cd {
+            extra_rw_paths.push(c.clone());
+        }
+    }
 
     // Keep sentinel files in a SEPARATE host TempDir that is NEVER bind-mounted as a directory
     // into the sandbox (prevents same-UID chmod/writes against secret_mask_000 or empty_ro_file).
@@ -364,6 +526,8 @@ pub fn run_linux_sandbox(
         enforce_landlock: true,
         enforce_seccomp: true,
         extra_env,
+        extra_ro_paths: ro_toolchains.clone(),
+        extra_rw_paths,
     };
     fs::write(
         &spec_host_path,
@@ -398,12 +562,58 @@ pub fn run_linux_sandbox(
         }
     }
 
-    // Isolate HOME with an empty tmpfs so ~/.ssh, ~/.aws, ~/.config/gcloud, ~/.kube,
-    // ~/.docker, ~/.config/sbx/credentials.yaml are completely absent (ENOENT).
-    cmd.arg("--tmpfs").arg(&home_dir);
+    // Isolate HOME with either a persistent Faraday-managed per-agent overlay or an empty tmpfs
+    // so host ~/.ssh, ~/.aws, ~/.config/gcloud, ~/.kube, ~/.docker are completely absent (ENOENT).
+    if let Some(overlay) = sandbox_home_overlay {
+        cmd.arg("--bind").arg(overlay).arg(&home_dir);
+    } else {
+        cmd.arg("--tmpfs").arg(&home_dir);
+    }
+
+    // Bind non-secret host ~/.gitconfig read-only so `git commit` preserves author identity.
+    let host_gitconfig = home_dir.join(".gitconfig");
+    if host_gitconfig.is_file() {
+        cmd.arg("--ro-bind").arg(&host_gitconfig).arg(&host_gitconfig);
+    }
+
+    // Bind discovered read-only host toolchains (~/.local/bin, ~/.cargo/bin, ~/.nvm, /nix, etc.)
+    // AFTER $HOME mount so user-installed agents & compilers resolve transparently in PATH.
+    for tc_dir in &ro_toolchains {
+        cmd.arg("--ro-bind").arg(tc_dir).arg(tc_dir);
+    }
+
+    // Mount Git worktree metadata if workspace is a worktree, while locking config & hooks RO.
+    if let Some((ref gd, ref cd)) = worktree_dirs {
+        cmd.arg("--bind").arg(gd).arg(gd);
+        if let Some(c) = cd {
+            cmd.arg("--bind").arg(c).arg(c);
+            for protected in [c.join("config"), c.join("hooks")] {
+                if protected.exists() {
+                    cmd.arg("--ro-bind").arg(&protected).arg(&protected);
+                }
+            }
+        }
+        let gd_cfg = gd.join("config");
+        if gd_cfg.exists() {
+            cmd.arg("--ro-bind").arg(&gd_cfg).arg(&gd_cfg);
+        }
+    }
 
     // Mount workspace R/W AFTER HOME/tmp tmpfs so workspaces inside $HOME or /tmp work.
     cmd.arg("--bind").arg(workspace_root).arg(workspace_root);
+
+    // Lock existing git submodule & worktree configs inside `.git/` read-only.
+    for sub_parent in [".git/modules", ".git/worktrees"] {
+        let dir = workspace_root.join(sub_parent);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let cfg = e.path().join("config");
+                if cfg.is_file() {
+                    cmd.arg("--ro-bind").arg(&cfg).arg(&cfg);
+                }
+            }
+        }
+    }
 
     // Bind-mount intra-repo read_only_subpaths as read-only AFTER workspace R/W bind.
     for sub in policy.effective_read_only_subpaths(allow_test_edits) {
@@ -517,6 +727,9 @@ pub fn run_linux_sandbox(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    // Ignore SIGINT/SIGQUIT in parent while child owns foreground TTY so Ctrl-C interrupts
+    // the agent's current generation instead of killing Faraday and leaking mount stubs.
+    let _sig_guard = SignalIgnoreGuard::install();
     let status = cmd
         .status()
         .map_err(|e| FaradayError::fail_closed(format!("failed to execute bwrap: {e}")))?;
@@ -563,12 +776,14 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
             let port = listener.local_addr()?.port();
             proxy_port = Some(port);
             let sock = sock_path.clone();
+            let ws_for_bridge = spec.workspace_root.clone();
+            let ro_for_bridge = spec.extra_ro_paths.clone();
             let key_bytes = hex::decode(&spec.bridge_hmac_key_hex).map_err(|e| {
                 FaradayError::fail_closed(format!("invalid bridge HMAC key hex: {e}"))
             })?;
             let key_arc = Arc::new(key_bytes);
             thread::spawn(move || {
-                run_net_bridge(listener, sock, key_arc);
+                run_net_bridge(listener, sock, key_arc, ws_for_bridge, ro_for_bridge);
             });
         }
     }
@@ -577,20 +792,46 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
     let agent_spec_path = PathBuf::from(format!("/tmp/.faraday_agent_spec_{}.json", std::process::id()));
     let mut agent_spec = spec.clone();
     agent_spec.bridge_hmac_key_hex.clear();
+    // Ensure stable `/run/faraday/bin` is on PATH so hooks & mcp-wrap always find `faraday`.
+    let current_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    agent_spec.extra_env.push((
+        "PATH".to_string(),
+        format!("/run/faraday/bin:{current_path}"),
+    ));
+    // Disable nested inner agent sandboxes (bwrap/userns) because Faraday is already the outer cage.
+    agent_spec.extra_env.push(("CLAUDE_CODE_DISABLE_SANDBOX".to_string(), "1".to_string()));
+    agent_spec.extra_env.push(("AGY_DISABLE_TERMINAL_SANDBOX".to_string(), "1".to_string()));
     if let Some(port) = proxy_port {
         let proxy_url = format!("http://127.0.0.1:{port}");
-        agent_spec.extra_env.push(("HTTP_PROXY".to_string(), proxy_url.clone()));
-        agent_spec.extra_env.push(("HTTPS_PROXY".to_string(), proxy_url.clone()));
-        agent_spec.extra_env.push(("ALL_PROXY".to_string(), proxy_url));
-        agent_spec
-            .extra_env
-            .push(("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string()));
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            agent_spec.extra_env.push((k.to_string(), proxy_url.clone()));
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            agent_spec
+                .extra_env
+                .push((k.to_string(), "localhost,127.0.0.1".to_string()));
+        }
     }
     if let Some(ref ca) = spec.ssl_cert_file {
         if ca.exists() {
-            agent_spec
-                .extra_env
-                .push(("SSL_CERT_FILE".to_string(), ca.display().to_string()));
+            let ca_str = ca.display().to_string();
+            for k in [
+                "SSL_CERT_FILE",
+                "NODE_EXTRA_CA_CERTS",
+                "REQUESTS_CA_BUNDLE",
+                "CARGO_HTTP_CAINFO",
+                "GIT_SSL_CAINFO",
+                "PIP_CERT",
+            ] {
+                agent_spec.extra_env.push((k.to_string(), ca_str.clone()));
+            }
         }
     }
     fs::write(
@@ -660,7 +901,12 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
     apply_no_new_privs()?;
     apply_memory_limit(spec.max_memory_mb)?;
     if spec.enforce_landlock {
-        apply_landlock(&spec.workspace_root, &spec.run_dir)?;
+        apply_landlock(
+            &spec.workspace_root,
+            &spec.run_dir,
+            &spec.extra_ro_paths,
+            &spec.extra_rw_paths,
+        )?;
     }
     if spec.enforce_seccomp {
         apply_seccomp_bpf()?;
@@ -673,7 +919,15 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
     )))
 }
 
-fn run_net_bridge(listener: TcpListener, wire_sock: PathBuf, hmac_key: Arc<Vec<u8>>) {
+fn run_net_bridge(
+    listener: TcpListener,
+    wire_sock: PathBuf,
+    hmac_key: Arc<Vec<u8>>,
+    workspace_root: PathBuf,
+    ro_toolchains: Vec<PathBuf>,
+) {
+    let ws_arc = Arc::new(workspace_root);
+    let ro_arc = Arc::new(ro_toolchains);
     for incoming in listener.incoming() {
         let client = match incoming {
             Ok(c) => c,
@@ -684,18 +938,26 @@ fn run_net_bridge(listener: TcpListener, wire_sock: PathBuf, hmac_key: Arc<Vec<u
         };
         let sock = wire_sock.clone();
         let key = Arc::clone(&hmac_key);
+        let ws = Arc::clone(&ws_arc);
+        let ro = Arc::clone(&ro_arc);
         thread::spawn(move || {
-            if let Err(e) = handle_bridge_conn(client, &sock, &key) {
+            if let Err(e) = handle_bridge_conn(client, &sock, &key, &ws, &ro) {
                 eprintln!("[faraday _net-bridge] bridge connection closed with error: {e}");
             }
         });
     }
 }
 
-fn handle_bridge_conn(mut client: TcpStream, wire_sock: &Path, hmac_key: &[u8]) -> io::Result<()> {
+fn handle_bridge_conn(
+    mut client: TcpStream,
+    wire_sock: &Path,
+    hmac_key: &[u8],
+    workspace_root: &Path,
+    ro_toolchains: &[PathBuf],
+) -> io::Result<()> {
     let peer = client.peer_addr()?;
     // Fail closed: NEVER sign an "unknown" PID 0 preamble when peer attribution fails!
-    let Some((exe_name, pid)) = identify_local_peer(&peer) else {
+    let Some((exe_name, pid)) = identify_local_peer(&peer, workspace_root, ro_toolchains) else {
         let body = r#"{"error":"faraday_bridge_blocked","status":403,"reason":"peer process attribution failed (fail-closed)"}"#;
         let resp = format!(
             "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -756,7 +1018,11 @@ fn handle_bridge_conn(mut client: TcpStream, wire_sock: &Path, hmac_key: &[u8]) 
 
 /// Resolve the calling process binary basename and PID for a loopback TCP connection
 /// by matching `/proc/net/tcp` socket inode against `/proc/<pid>/fd/*` and `/proc/<pid>/exe`.
-fn identify_local_peer(peer: &SocketAddr) -> Option<(String, u32)> {
+fn identify_local_peer(
+    peer: &SocketAddr,
+    workspace_root: &Path,
+    ro_toolchains: &[PathBuf],
+) -> Option<(String, u32)> {
     let port_hex = format!("{:04X}", peer.port());
     let target_local = format!("0100007F:{port_hex}");
     let tcp_table = fs::read_to_string("/proc/net/tcp").ok()?;
@@ -786,6 +1052,10 @@ fn identify_local_peer(peer: &SocketAddr) -> Option<(String, u32)> {
                 if link.to_string_lossy() == needle {
                     let exe = fs::read_link(entry.path().join("exe")).ok()?;
                     let exe_canon = exe.canonicalize().unwrap_or(exe);
+                    // NEVER trust binaries residing inside the writable workspace (even if workspace is under /opt!)
+                    if exe_canon.starts_with(workspace_root) {
+                        return Some((format!("untrusted:{}", exe_canon.display()), pid));
+                    }
                     let exe_str = exe_canon.to_string_lossy();
                     let trusted_prefixes = [
                         "/usr/bin/",
@@ -795,9 +1065,11 @@ fn identify_local_peer(peer: &SocketAddr) -> Option<(String, u32)> {
                         "/sbin/",
                         "/opt/",
                         "/nix/store/",
+                        "/run/faraday/bin/",
                     ];
                     let extra_dir = std::env::var("FARADAY_TRUSTED_BIN_DIR").ok();
                     let is_trusted = trusted_prefixes.iter().any(|p| exe_str.starts_with(p))
+                        || ro_toolchains.iter().any(|d| exe_canon.starts_with(d))
                         || extra_dir
                             .as_deref()
                             .is_some_and(|d| !d.is_empty() && exe_str.starts_with(d));
@@ -870,7 +1142,12 @@ struct LandlockPathBeneathAttr {
     parent_fd: i32,
 }
 
-fn apply_landlock(workspace_root: &Path, run_dir: &Path) -> Result<()> {
+fn apply_landlock(
+    workspace_root: &Path,
+    run_dir: &Path,
+    extra_ro_paths: &[PathBuf],
+    extra_rw_paths: &[PathBuf],
+) -> Result<()> {
     const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
     const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
     const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
@@ -968,7 +1245,7 @@ fn apply_landlock(workspace_root: &Path, run_dir: &Path) -> Result<()> {
         Ok(())
     };
 
-    // Read-only system runtime + /proc
+    // Read-only system runtime + /proc + discovered toolchains
     for ro in [
         "/usr",
         "/bin",
@@ -978,14 +1255,21 @@ fn apply_landlock(workspace_root: &Path, run_dir: &Path) -> Result<()> {
         "/etc",
         "/opt",
         "/proc",
+        "/nix",
     ] {
         add_path(Path::new(ro), ro_access)?;
     }
-    // Read-write device essentials, /tmp, workspace; /run/faraday itself is RO,
-    // and only /run/faraday/wire gets write access for UDS socket connect.
+    for ro in extra_ro_paths {
+        add_path(ro, ro_access)?;
+    }
+    // Read-write device essentials, /tmp, workspace, isolated $HOME overlay, and git worktree dirs;
+    // /run/faraday itself is RO, and only /run/faraday/wire gets write access for UDS socket connect.
     add_path(Path::new("/dev"), rw_access)?;
     add_path(Path::new("/tmp"), rw_access)?;
     add_path(workspace_root, rw_access)?;
+    for rw in extra_rw_paths {
+        add_path(rw, rw_access)?;
+    }
     add_path(run_dir, ro_access)?;
     let wire_dir = run_dir.join("wire");
     if wire_dir.exists() {
@@ -1130,6 +1414,42 @@ fn apply_seccomp_bpf() -> Result<()> {
             k: eperm_ret,
         });
     }
+
+    // Block terminal keystroke injection ioctls (TIOCSTI=0x5412, TIOCLINUX=0x541C)
+    // without breaking interactive TUIs (keeps controlling TTY intact unlike --new-session).
+    const TIOCSTI: u32 = 0x5412;
+    const TIOCLINUX: u32 = 0x541C;
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 0,
+        jf: 4,
+        k: libc::SYS_ioctl as u32,
+    });
+    // Load struct seccomp_data.args[1] (offset 24, low 32 bits of ioctl request on LE)
+    filter.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 24,
+    });
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 1,
+        jf: 0,
+        k: TIOCSTI,
+    });
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 0,
+        jf: 1,
+        k: TIOCLINUX,
+    });
+    filter.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: eperm_ret,
+    });
 
     // Default allow remaining syscalls (contained by mount-ns, netns, pidns, and Landlock).
     filter.push(SockFilter {

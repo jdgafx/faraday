@@ -24,22 +24,29 @@ flowchart LR
 # Build static release binary (uses rustls; zero OpenSSL dependency)
 cargo build --release
 
-# Run the automated 10-point live red-team suite (100% ephemeral temp dirs; zero host writes)
+# 1. Check host readiness (kernel LSMs, toolchains, agents, quickstart commands)
+./target/release/faraday doctor
+
+# 2. Generate a starter policy tailored to your coding agent (claude|codex|gemini|agy|cursor|generic)
+./target/release/faraday init --preset claude
+
+# 3. Run any AI coding agent inside the Faraday cage (auto-detects preset, toolchains,
+#    persistent $HOME overlay, phantom-vaulted API keys, and ephemeral RAM Root CA)
+./target/release/faraday run -- claude
+
+# 4. Run the automated 12-point live red-team & work-ready suite (ephemeral temp dirs; zero host writes)
 ./target/release/faraday selftest
 ./target/release/faraday selftest --json
 
-# Preview effective kernel containment layers without running an agent
-./target/release/faraday run --dry-run -v -- claude
-
-# Export fail-closed enterprise MDM bundles for all 9 harnesses + Agent Plugins 1.1.0
-./target/release/faraday mdm export --out ./dist/mdm
-
-# Launch terminal-optimized management & real-time telemetry TUI (NO_COLOR supported)
+# 5. Launch terminal-optimized management & real-time telemetry TUI (NO_COLOR supported)
 ./target/release/faraday tui
 ./target/release/faraday tui --render-once --tab overview --width 120 --height 36
 
-# Launch embedded localhost-only Web GUI & real-time SSE console (zero external CDN deps)
+# 6. Launch embedded localhost-only Web GUI & real-time SSE console (zero external CDN deps)
 ./target/release/faraday ui --port 48110
+
+# 7. Export fail-closed enterprise MDM bundles for all 9 harnesses + Agent Plugins 1.1.0
+./target/release/faraday mdm export --out ./dist/mdm
 ```
 
 ## Interfaces (Single Static Binary)

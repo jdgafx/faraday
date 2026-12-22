@@ -105,33 +105,96 @@ pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Ve
 }
 
 /// Parse `<pkg>@<ver>` (npm/yarn/pnpm/cargo) or `<pkg>==<ver>` (pip/uv) specs from CLI args.
+/// Skips non-install subcommands (`run`, `test`, `ci`, `build`, `check`) and flag-value pairs
+/// (`-r requirements.txt`, `-c constraints.txt`, `-e .`, `--manifest-path ...`) so normal
+/// dev workflows are never falsely blocked!
 pub fn extract_package_specs(pm: PackageManager, args: &[String]) -> Vec<(String, Option<String>)> {
+    // Non-install subcommands have zero new registry packages to cooldown-check.
+    if let Some(first) = args.first().map(|s| s.as_str()) {
+        if matches!(
+            first,
+            "run" | "test" | "start" | "ci" | "build" | "check" | "fmt" | "clippy" | "exec" | "list" | "ls" | "freeze" | "audit"
+        ) {
+            return Vec::new();
+        }
+    }
+
     let mut specs = Vec::new();
+    let mut skip_next = false;
     for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
         if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "-r" | "--requirement"
+                    | "-c"
+                    | "--constraint"
+                    | "-e"
+                    | "--editable"
+                    | "-f"
+                    | "--find-links"
+                    | "-i"
+                    | "--index-url"
+                    | "--extra-index-url"
+                    | "--prefix"
+                    | "--target"
+                    | "-t"
+                    | "--manifest-path"
+                    | "--registry"
+                    | "--cwd"
+            ) {
+                skip_next = true;
+            }
             continue;
         }
         if matches!(
             arg.as_str(),
-            "install" | "i" | "add" | "pip" | "pkg"
+            "install" | "i" | "add" | "pip" | "pkg" | "sync"
         ) {
+            continue;
+        }
+        // Skip local filesystem paths and URLs
+        if arg == "."
+            || arg.starts_with("./")
+            || arg.starts_with("../")
+            || arg.starts_with('/')
+            || arg.contains("://")
+            || arg.ends_with(".txt")
+            || arg.ends_with(".whl")
+            || arg.ends_with(".tar.gz")
+        {
             continue;
         }
         if pm.is_python() {
             if let Some((pkg, ver)) = arg.split_once("==") {
                 specs.push((pkg.trim().to_string(), Some(ver.trim().to_string())));
             } else {
-                specs.push((arg.trim().to_string(), None));
+                let clean = arg
+                    .split(['>', '<', '~', '!', ';', '['])
+                    .next()
+                    .unwrap_or(arg)
+                    .trim();
+                if !clean.is_empty() {
+                    specs.push((clean.to_string(), None));
+                }
             }
         } else if let Some(rest) = arg.strip_prefix('@') {
             // Scoped npm package `@scope/pkg@1.2.3`
             if let Some((scoped, ver)) = rest.split_once('@') {
-                specs.push((format!("@{scoped}"), Some(ver.to_string())));
+                let clean_ver = ver.trim_start_matches(['^', '~', '=', '>', '<']);
+                specs.push((format!("@{scoped}"), Some(clean_ver.to_string())));
             } else {
                 specs.push((arg.to_string(), None));
             }
         } else if let Some((pkg, ver)) = arg.split_once('@') {
-            specs.push((pkg.to_string(), Some(ver.to_string())));
+            let clean_ver = ver.trim_start_matches(['^', '~', '=', '>', '<']);
+            specs.push((pkg.to_string(), Some(clean_ver.to_string())));
         } else {
             specs.push((arg.to_string(), None));
         }

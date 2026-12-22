@@ -29,12 +29,83 @@ impl LocalCaPaths {
 fn build_ca_params() -> Result<CertificateParams> {
     let mut params = CertificateParams::new(Vec::<String>::new())
         .map_err(|e| FaradayError::fail_closed(format!("rcgen params error: {e}")))?;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Pathlen=0 prevents intermediate CA issuance (tighter than Unconstrained).
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     let mut dn = DistinguishedName::new();
     dn.push(DnType::OrganizationName, "New Dawn AI - Faraday Local CA");
     dn.push(DnType::CommonName, "Faraday Local Inspection Root CA");
     params.distinguished_name = dn;
     Ok(params)
+}
+
+/// Per-run in-memory Root CA (private key NEVER persisted to disk permanently).
+/// Only the public `ca.pem` is exported into an ephemeral temp file for the sandboxed session.
+pub struct EphemeralCa {
+    ca_cert_pem: String,
+    ca_key_pem: String,
+    _cert_tempdir: tempfile::TempDir,
+    pub cert_path: PathBuf,
+}
+
+impl EphemeralCa {
+    pub fn generate() -> Result<Self> {
+        let params = build_ca_params()?;
+        let key_pair = KeyPair::generate()
+            .map_err(|e| FaradayError::fail_closed(format!("ephemeral CA keygen error: {e}")))?;
+        let cert = params
+            .self_signed(&key_pair)
+            .map_err(|e| FaradayError::fail_closed(format!("ephemeral CA self-sign error: {e}")))?;
+        let ca_cert_pem = cert.pem();
+        let ca_key_pem = key_pair.serialize_pem();
+        let dir = tempfile::tempdir().map_err(|e| {
+            FaradayError::fail_closed(format!("failed to create ephemeral CA dir: {e}"))
+        })?;
+        let cert_path = dir.path().join("ca.pem");
+        fs::write(&cert_path, &ca_cert_pem)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to write ephemeral ca.pem: {e}")))?;
+        Ok(Self {
+            ca_cert_pem,
+            ca_key_pem,
+            _cert_tempdir: dir,
+            cert_path,
+        })
+    }
+
+    pub fn cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    pub fn mint_host_server_config(&self, hostname: &str) -> Result<Arc<rustls::ServerConfig>> {
+        mint_leaf_from_key_pem(&self.ca_key_pem, hostname)
+    }
+}
+
+fn mint_leaf_from_key_pem(ca_key_pem: &str, hostname: &str) -> Result<Arc<rustls::ServerConfig>> {
+    let ca_key = KeyPair::from_pem(ca_key_pem)
+        .map_err(|e| FaradayError::fail_closed(format!("invalid CA key PEM: {e}")))?;
+    let ca_cert = build_ca_params()?
+        .self_signed(&ca_key)
+        .map_err(|e| FaradayError::fail_closed(format!("failed to reconstruct CA cert: {e}")))?;
+
+    let leaf_params = CertificateParams::new(vec![hostname.to_string()])
+        .map_err(|e| FaradayError::fail_closed(format!("leaf cert params error: {e}")))?;
+    let leaf_key = KeyPair::generate()
+        .map_err(|e| FaradayError::fail_closed(format!("leaf keygen error: {e}")))?;
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .map_err(|e| FaradayError::fail_closed(format!("leaf sign error: {e}")))?;
+
+    let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| FaradayError::fail_closed(format!("rustls protocol error: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| FaradayError::fail_closed(format!("rustls server config error: {e}")))?;
+    Ok(Arc::new(cfg))
 }
 
 /// Generate a local Root CA (`faraday tls init --home <dir>`) enabling HTTPS `CONNECT`
@@ -77,30 +148,7 @@ pub fn mint_host_server_config(
     }
     let ca_key_pem = fs::read_to_string(&ca_paths.key_path)
         .map_err(|e| FaradayError::fail_closed(format!("failed to read ca-key.pem: {e}")))?;
-    let ca_key = KeyPair::from_pem(&ca_key_pem)
-        .map_err(|e| FaradayError::fail_closed(format!("invalid CA key PEM: {e}")))?;
-    let ca_cert = build_ca_params()?
-        .self_signed(&ca_key)
-        .map_err(|e| FaradayError::fail_closed(format!("failed to reconstruct CA cert: {e}")))?;
-
-    let leaf_params = CertificateParams::new(vec![hostname.to_string()])
-        .map_err(|e| FaradayError::fail_closed(format!("leaf cert params error: {e}")))?;
-    let leaf_key = KeyPair::generate()
-        .map_err(|e| FaradayError::fail_closed(format!("leaf keygen error: {e}")))?;
-    let leaf_cert = leaf_params
-        .signed_by(&leaf_key, &ca_cert, &ca_key)
-        .map_err(|e| FaradayError::fail_closed(format!("leaf sign error: {e}")))?;
-
-    let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| FaradayError::fail_closed(format!("rustls protocol error: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .map_err(|e| FaradayError::fail_closed(format!("rustls server config error: {e}")))?;
-    Ok(Arc::new(cfg))
+    mint_leaf_from_key_pem(&ca_key_pem, hostname)
 }
 
 /// Human-readable TLS inspection status string for `faraday status`.

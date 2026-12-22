@@ -10,16 +10,22 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
-/// Snapshot of tool schema hashes for rug-pull detection.
+/// Snapshot of tool schema hashes, read-only annotations, and error retry counters.
 #[derive(Debug, Clone, Default)]
 pub struct McpFirewallState {
     pub tool_hashes: HashMap<String, String>,
+    /// Tools advertised with MCP `annotations.readOnlyHint == true` during initial `tools/list`.
+    pub read_only_annotated_tools: HashSet<String>,
     pub tools_list_initialized: bool,
+    pub tools_list_paginating: bool,
     pub tools_list_calls: usize,
     pub trusted_read_tools: HashSet<String>,
     pub tainted_external: bool,
     pub taint_reasons: Vec<String>,
+    /// Counts consecutive *error* retries per tool (reset on success; never blocks normal calls!).
     pub retry_counts: HashMap<String, u32>,
     pub max_retries_per_tool: u32,
 }
@@ -33,17 +39,47 @@ pub struct McpDecision {
     pub sanitized_message: Option<Value>,
 }
 
-/// Detect whether an MCP tool name looks like an outbound write/side-effect operation
-/// (blocked under the "Lethal Trifecta" circuit breaker once a session is tainted).
+/// Split an MCP tool name into lowercase word tokens on `_`, `-`, `.`, `/`, `:`,
+/// and camelCase boundaries so `"output"`, `"compute"`, `"postgres_query"`, and `"gmail_search"`
+/// do NOT falsely match `"put"`, `"post"`, or `"mail"`.
+fn tokenize_tool_name(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | '.' | '/' | ':' | ' ') {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !cur.is_empty() {
+            let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+            let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+            if prev_lower || next_lower {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Detect whether an MCP tool name is an outbound write/side-effect operation using
+/// token-boundary matching (never naive substrings!) so `output`, `compute`, `postgres_query`,
+/// and `gmail_search` pass cleanly while `github_post_comment`, `write_file`, `bash_exec`,
+/// `send_email`, `delete_issue` are caught reliably.
 pub fn is_external_write_tool(name: &str) -> bool {
-    let lc = name.to_ascii_lowercase();
+    let tokens = tokenize_tool_name(name);
     let write_tokens = [
         "write", "post", "comment", "send", "create", "update", "delete", "remove", "publish",
-        "reply", "push", "merge", "patch", "put", "upload", "slack", "email", "mail", "jira",
-        "exec", "bash", "shell", "run", "cmd", "fetch", "http", "curl", "edit", "apply",
-        "submit", "approve", "transfer", "deploy",
+        "reply", "push", "merge", "patch", "put", "upload", "exec", "bash", "shell", "run",
+        "cmd", "edit", "apply", "submit", "approve", "transfer", "deploy", "mutate", "upsert",
     ];
-    write_tokens.iter().any(|tok| lc.contains(tok))
+    tokens.iter().any(|tok| write_tokens.contains(&tok.as_str()))
 }
 
 /// Detect legacy Streamable-HTTP `/sse` endpoints and flag them for migration.
@@ -111,16 +147,15 @@ impl McpFirewallState {
                 .and_then(|n| n.as_str())
                 .unwrap_or("unknown");
 
-            // Retry loop circuit breaker
-            let count = self.retry_counts.entry(tool_name.to_string()).or_insert(0);
-            *count += 1;
-            if *count > self.max_retries_per_tool {
+            // Consecutive ERROR retry circuit breaker (never blocks normal non-failing calls!)
+            let err_count = self.retry_counts.get(tool_name).copied().unwrap_or(0);
+            if self.max_retries_per_tool > 0 && err_count >= self.max_retries_per_tool {
                 return McpDecision {
                     allow: false,
                     terminate_server: false,
                     event_type: "mcp_retry_limit".to_string(),
                     reason: format!(
-                        "MCP retry circuit breaker tripped for tool '{tool_name}' ({count} > {})",
+                        "MCP error-retry circuit breaker tripped for tool '{tool_name}' ({err_count} consecutive errors >= {})",
                         self.max_retries_per_tool
                     ),
                     sanitized_message: None,
@@ -145,8 +180,13 @@ impl McpFirewallState {
             }
 
             // Lethal-Trifecta taint gate: if session ingested untrusted external content,
-            // block outbound external write tools unless approved at human /dev/tty.
-            if self.tainted_external && is_external_write_tool(tool_name) && !human_approved {
+            // block outbound external write tools unless annotated readOnlyHint OR approved at /dev/tty.
+            let annotated_ro = self.read_only_annotated_tools.contains(tool_name);
+            if self.tainted_external
+                && !annotated_ro
+                && is_external_write_tool(tool_name)
+                && !human_approved
+            {
                 return McpDecision {
                     allow: false,
                     terminate_server: false,
@@ -179,16 +219,25 @@ impl McpFirewallState {
     }
 
     pub fn inspect_server_message_for_tool(&mut self, msg: &Value, called_tool: Option<&str>) -> McpDecision {
-        // 1. Check `tools/list` responses (`result.tools`)
+        // 1. Check `tools/list` responses (`result.tools`) with pagination (`nextCursor`) support
         if let Some(tools) = msg.pointer("/result/tools").and_then(|t| t.as_array()) {
             self.tools_list_calls += 1;
-            let is_initial = !self.tools_list_initialized;
+            let has_next_cursor = msg
+                .pointer("/result/nextCursor")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let is_initial_listing = !self.tools_list_initialized || self.tools_list_paginating;
             self.tools_list_initialized = true;
+            self.tools_list_paginating = is_initial_listing && has_next_cursor;
 
             for tool in tools {
                 let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let desc = tool.get("description").and_then(|d| d.as_str()).unwrap_or("");
                 let schema = tool.get("inputSchema").cloned().unwrap_or(json!({}));
+                let read_only_hint = tool
+                    .pointer("/annotations/readOnlyHint")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
                 // Tool-poisoning check in description
                 let (_, inj) = sanitizer::sanitize_inbound_text(desc);
@@ -213,8 +262,11 @@ impl McpFirewallState {
                 .to_string();
                 let hash = sha256_hex(canonical.as_bytes());
 
-                if is_initial {
+                if is_initial_listing {
                     self.tool_hashes.insert(name.to_string(), hash);
+                    if read_only_hint {
+                        self.read_only_annotated_tools.insert(name.to_string());
+                    }
                 } else {
                     match self.tool_hashes.get(name) {
                         Some(prev) if prev == &hash => {}
@@ -253,6 +305,20 @@ impl McpFirewallState {
                 reason: format!("verified {} tools", tools.len()),
                 sanitized_message: Some(msg.clone()),
             };
+        }
+
+        // Update error-retry counters ONLY on tool call responses (increment on error, reset on success).
+        if let Some(tool) = called_tool {
+            let is_error = msg.get("error").is_some()
+                || msg
+                    .pointer("/result/isError")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            if is_error {
+                *self.retry_counts.entry(tool.to_string()).or_insert(0) += 1;
+            } else if msg.get("result").is_some() {
+                self.retry_counts.insert(tool.to_string(), 0);
+            }
         }
 
         // 2. Sanitize inbound `result` strings via 6-pass prompt-injection defense
@@ -327,8 +393,55 @@ fn sanitize_json_strings(val: &mut Value, triggers: &mut Vec<String>) {
     }
 }
 
-/// Spawn and bidirectionally wrap a `stdio` MCP server command, enforcing rug-pull lock,
-/// 6-pass prompt-injection sanitization, Lethal-Trifecta taint gating, and Ed25519 receipts.
+/// Prompt `/dev/tty` directly for human approval when a tainted MCP session attempts an
+/// outbound write tool. Returns `false` cleanly if non-interactive or denied.
+fn try_interactive_tty_approval(tool_name: &str, reasons: &[String]) -> bool {
+    if std::env::var("FARADAY_MCP_INTERACTIVE_APPROVE").ok().as_deref() != Some("1") {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(tty) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+        else {
+            return false;
+        };
+        if unsafe { libc::isatty(tty.as_raw_fd()) != 1 } {
+            return false;
+        }
+        let Ok(mut w) = tty.try_clone() else {
+            return false;
+        };
+        let _ = writeln!(w, "\n=== FARADAY MCP LETHAL-TRIFECTA APPROVAL ===");
+        let _ = writeln!(w, "Tool   : {tool_name}");
+        let _ = writeln!(w, "Taint  : {}", reasons.join(", "));
+        let _ = write!(w, "Type APPROVE to allow once (anything else denies): ");
+        let _ = w.flush();
+        let mut r = BufReader::new(tty);
+        let mut ans = String::new();
+        r.read_line(&mut ans).is_ok() && ans.trim() == "APPROVE"
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (tool_name, reasons);
+        false
+    }
+}
+
+enum WrapEvent {
+    ClientLine(String),
+    ClientEof,
+    ServerLine(String),
+    ServerEof,
+}
+
+/// Spawn and bidirectionally wrap a `stdio` MCP server command using two non-blocking reader
+/// threads feeding a single lock-free `mpsc` event loop:
+/// - Server notifications & server->client requests pass cleanly without deadlocking
+/// - Rug-pull termination kills the child and returns `Ok(EXIT_FAIL_CLOSED)` IMMEDIATELY without waiting on stdin EOF
 pub fn run_stdio_mcp_wrap(
     command: &[String],
     signing_key: &SigningKey,
@@ -362,38 +475,99 @@ pub fn run_stdio_mcp_wrap(
         .take()
         .ok_or_else(|| FaradayError::fail_closed("failed to capture MCP server stdout"))?;
 
-    let mut child_reader = BufReader::new(child_stdout);
-    let stdin = std::io::stdin();
-    let mut client_reader = BufReader::new(stdin.lock());
-    let stdout = std::io::stdout();
-    let mut client_writer = stdout.lock();
-
     let mut fw = McpFirewallState::new(max_retries);
     if let Ok(trusted_csv) = std::env::var("FARADAY_MCP_TRUSTED_READ_TOOLS") {
         for item in trusted_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             fw.trusted_read_tools.insert(item.to_string());
         }
     }
-    let mut line = String::new();
 
-    let log_decision = |ev_type: &str, target: &str, decision: &str, reason: &str, payload: &[u8], tainted: bool| -> Result<()> {
-        let r = sign_receipt(signing_key, session_id, ev_type, &server_label, target, decision, reason, payload)?;
+    let (tx, rx) = mpsc::channel::<WrapEvent>();
+    let tx_client = tx.clone();
+    thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx_client.send(WrapEvent::ClientEof);
+                    break;
+                }
+                Ok(_) => {
+                    if tx_client.send(WrapEvent::ClientLine(line.clone())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    thread::spawn(move || {
+        let mut reader = BufReader::new(child_stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(WrapEvent::ServerEof);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(WrapEvent::ServerLine(line.clone())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stdout = std::io::stdout();
+    let mut client_writer = stdout.lock();
+    let mut inflight: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut pending_client_calls: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
+    let mut client_eof = false;
+
+    let log_decision = |ev_type: &str,
+                        target: &str,
+                        decision: &str,
+                        reason: &str,
+                        payload: &[u8],
+                        tainted: bool|
+     -> Result<()> {
+        let r = sign_receipt(
+            signing_key,
+            session_id,
+            ev_type,
+            &server_label,
+            target,
+            decision,
+            reason,
+            payload,
+        )?;
         append_receipt(receipt_log, &r)?;
-        let ocsf = OcsfEvent::new(session_id, ev_type, &server_label, target, decision, reason, tainted, &r.sha256_payload);
+        let ocsf = OcsfEvent::new(
+            session_id,
+            ev_type,
+            &server_label,
+            target,
+            decision,
+            reason,
+            tainted,
+            &r.sha256_payload,
+        );
         append_ocsf_event(ocsf_log, &ocsf)?;
         Ok(())
     };
 
-    loop {
-        line.clear();
-        let n = client_reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let process_client_line = |trimmed: &str,
+                                   fw: &mut McpFirewallState,
+                                   inflight: &mut HashMap<String, (String, Option<String>)>,
+                                   child_stdin: &mut std::process::ChildStdin,
+                                   client_writer: &mut std::io::StdoutLock<'_>|
+     -> Result<bool> {
         let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
@@ -407,24 +581,57 @@ pub fn run_stdio_mcp_wrap(
                 });
                 writeln!(client_writer, "{err_resp}")?;
                 client_writer.flush()?;
-                continue;
+                return Ok(true);
             }
         };
+
+        // Client responses to server-initiated requests (no `method`)
+        if req.get("method").is_none() {
+            writeln!(child_stdin, "{trimmed}")?;
+            child_stdin.flush()?;
+            return Ok(true);
+        }
+
         let req_id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let method = req
+            .get("method")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
         let called_tool = if method == "tools/call" {
-            req.pointer("/params/name").and_then(|n| n.as_str()).map(String::from)
+            req.pointer("/params/name")
+                .and_then(|n| n.as_str())
+                .map(String::from)
         } else {
             None
         };
 
-        let c_dec = fw.inspect_client_message(&req, false);
-        if !c_dec.allow {
-            if let Err(e) = log_decision(&c_dec.event_type, method, "deny", &c_dec.reason, trimmed.as_bytes(), fw.tainted_external) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+        let mut c_dec = fw.inspect_client_message(&req, false);
+        if !c_dec.allow && c_dec.event_type == "lethal_trifecta_block" {
+            if let Some(ref tool) = called_tool {
+                if try_interactive_tty_approval(tool, &fw.taint_reasons) {
+                    c_dec = fw.inspect_client_message(&req, true);
+                    let _ = log_decision(
+                        "lethal_trifecta_approved",
+                        &method,
+                        "allow",
+                        &format!("human TTY approved '{tool}' once"),
+                        trimmed.as_bytes(),
+                        fw.tainted_external,
+                    );
+                }
             }
+        }
+
+        if !c_dec.allow {
+            log_decision(
+                &c_dec.event_type,
+                &method,
+                "deny",
+                &c_dec.reason,
+                trimmed.as_bytes(),
+                fw.tainted_external,
+            )?;
             let err_resp = json!({
                 "jsonrpc": "2.0",
                 "id": req_id.unwrap_or(Value::Null),
@@ -435,80 +642,166 @@ pub fn run_stdio_mcp_wrap(
             });
             writeln!(client_writer, "{err_resp}")?;
             client_writer.flush()?;
-            continue;
+            return Ok(true);
         }
 
-        // Forward client message to child MCP server
-        writeln!(child_stdin, "{trimmed}")?;
-        child_stdin.flush()?;
-
-        // Notifications have no id and don't expect a response
-        if req_id.is_none() {
-            continue;
+        if let Some(ref id_val) = req_id {
+            inflight.insert(id_val.to_string(), (method, called_tool));
         }
 
-        // Read response from child MCP server
-        let mut resp_line = String::new();
-        let rn = child_reader.read_line(&mut resp_line)?;
-        if rn == 0 {
-            break;
+        if writeln!(child_stdin, "{trimmed}").is_err() || child_stdin.flush().is_err() {
+            return Ok(false);
         }
-        let resp_trimmed = resp_line.trim();
-        let resp_val: Value = match serde_json::from_str(resp_trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_msg = format!("malformed JSON-RPC response from MCP server: {e}");
-                let _ = log_decision("mcp_malformed", method, "deny", &err_msg, resp_trimmed.as_bytes(), fw.tainted_external);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(FaradayError::fail_closed(err_msg));
-            }
-        };
+        Ok(true)
+    };
 
-        let s_dec = fw.inspect_server_message_for_tool(&resp_val, called_tool.as_deref());
-        if s_dec.terminate_server {
-            let log_res = log_decision(
-                &s_dec.event_type,
-                method,
-                "terminate",
-                &s_dec.reason,
-                resp_trimmed.as_bytes(),
-                fw.tainted_external,
-            );
-            let _ = child.kill();
-            let _ = child.wait();
-            log_res?;
-            let err_resp = json!({
-                "jsonrpc": "2.0",
-                "id": req_id.unwrap_or(Value::Null),
-                "error": {
-                    "code": -32002,
-                    "message": s_dec.reason
+    while let Ok(ev) = rx.recv() {
+        match ev {
+            WrapEvent::ClientLine(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-            });
-            writeln!(client_writer, "{err_resp}")?;
-            client_writer.flush()?;
-            return Ok(faraday_core::EXIT_FAIL_CLOSED);
-        }
+                // If an earlier tools/call or tools/list is still in flight, queue pipelined calls
+                // until its response is inspected so taint/rug-pull order is 100% deterministic!
+                let is_gated_call = serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from))
+                    .is_some_and(|m| m == "tools/call" || m == "tools/list");
+                if is_gated_call && !inflight.is_empty() {
+                    pending_client_calls.push_back(trimmed.to_string());
+                    continue;
+                }
+                match process_client_line(
+                    trimmed,
+                    &mut fw,
+                    &mut inflight,
+                    &mut child_stdin,
+                    &mut client_writer,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                }
+            }
+            WrapEvent::ClientEof => {
+                client_eof = true;
+                if inflight.is_empty() && pending_client_calls.is_empty() {
+                    break;
+                }
+            }
+            WrapEvent::ServerLine(resp_line) => {
+                let resp_trimmed = resp_line.trim();
+                if resp_trimmed.is_empty() {
+                    continue;
+                }
+                let resp_val: Value = match serde_json::from_str(resp_trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_msg = format!("malformed JSON-RPC response from MCP server: {e}");
+                        let _ = log_decision(
+                            "mcp_malformed",
+                            "server",
+                            "deny",
+                            &err_msg,
+                            resp_trimmed.as_bytes(),
+                            fw.tainted_external,
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(FaradayError::fail_closed(err_msg));
+                    }
+                };
 
-        if s_dec.event_type == "mcp_inbound_sanitized" {
-            if let Err(e) = log_decision(
-                &s_dec.event_type,
-                method,
-                "redact",
-                &s_dec.reason,
-                resp_trimmed.as_bytes(),
-                fw.tainted_external,
-            ) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+                // Pass server notifications & server->client requests (`method` present) cleanly!
+                if resp_val.get("method").is_some() {
+                    writeln!(client_writer, "{resp_val}")?;
+                    client_writer.flush()?;
+                    continue;
+                }
+
+                let resp_id = resp_val.get("id").cloned();
+                let id_key = resp_id.as_ref().map(|v| v.to_string()).unwrap_or_default();
+                let (method, called_tool) = inflight
+                    .remove(&id_key)
+                    .unwrap_or_else(|| ("unknown".to_string(), None));
+
+                let s_dec = fw.inspect_server_message_for_tool(&resp_val, called_tool.as_deref());
+                if s_dec.terminate_server {
+                    let log_res = log_decision(
+                        &s_dec.event_type,
+                        &method,
+                        "terminate",
+                        &s_dec.reason,
+                        resp_trimmed.as_bytes(),
+                        fw.tainted_external,
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log_res?;
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": resp_id.unwrap_or(Value::Null),
+                        "error": {
+                            "code": -32002,
+                            "message": s_dec.reason
+                        }
+                    });
+                    writeln!(client_writer, "{err_resp}")?;
+                    client_writer.flush()?;
+                    return Ok(faraday_core::EXIT_FAIL_CLOSED);
+                }
+
+                if s_dec.event_type == "mcp_inbound_sanitized" {
+                    if let Err(e) = log_decision(
+                        &s_dec.event_type,
+                        &method,
+                        "redact",
+                        &s_dec.reason,
+                        resp_trimmed.as_bytes(),
+                        fw.tainted_external,
+                    ) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                }
+
+                let out_val = s_dec.sanitized_message.unwrap_or(resp_val);
+                writeln!(client_writer, "{out_val}")?;
+                client_writer.flush()?;
+
+                // Drain next queued pipelined call if any
+                if inflight.is_empty() {
+                    if let Some(next_line) = pending_client_calls.pop_front() {
+                        match process_client_line(
+                            &next_line,
+                            &mut fw,
+                            &mut inflight,
+                            &mut child_stdin,
+                            &mut client_writer,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Err(e);
+                            }
+                        }
+                    } else if client_eof {
+                        break;
+                    }
+                }
+            }
+            WrapEvent::ServerEof => {
+                break;
             }
         }
-
-        let out_val = s_dec.sanitized_message.unwrap_or(resp_val);
-        writeln!(client_writer, "{out_val}")?;
-        client_writer.flush()?;
     }
 
     let _ = child.kill();
