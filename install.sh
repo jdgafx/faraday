@@ -122,38 +122,61 @@ install_linux_deps() {
     fi
   fi
 
-  # Ubuntu 24.04+ restricts unprivileged user namespaces via AppArmor.
-  # Instead of weakening the entire host with sysctl=0, install a scoped AppArmor profile
-  # granting userns ONLY to bubblewrap (/usr/bin/bwrap) and reload it persistently.
-  if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-    val="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
-    if [ "$val" = "1" ]; then
-      bwrap_bin="$(command -v bwrap 2>/dev/null || echo /usr/bin/bwrap)"
-      profile_path="/etc/apparmor.d/faraday-bwrap"
-      if [ ! -f "$profile_path" ]; then
-        log "Detected Ubuntu AppArmor userns restriction — installing scoped profile at $profile_path (keeps host restriction intact)..."
-        tmp_prof="$(mktemp)"
-        cat >"$tmp_prof" <<EOF
-# Scoped AppArmor profile for Faraday bubblewrap isolation (keeps global userns restriction enabled)
+  # Verify live bwrap unprivileged pid+net namespace support; on Ubuntu 24.04+ AppArmor
+  # can block unprivileged userns or loopback RTM_NEWADDR inside bwrap --unshare-net.
+  if need_cmd bwrap; then
+    if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
+      if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+        val="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
+        if [ "$val" = "1" ]; then
+          bwrap_bin="$(command -v bwrap 2>/dev/null || echo /usr/bin/bwrap)"
+          if [ "$(id -u)" -eq 0 ] || need_cmd sudo; then
+            if [ -f /etc/apparmor.d/bwrap ]; then
+              log "Detected Ubuntu AppArmor userns restriction — adding scoped capability/userns rule to /etc/apparmor.d/local/bwrap..."
+              tmp_local="$(mktemp)"
+              printf 'userns,\ncapability net_admin,\nnetwork,\n' >"$tmp_local"
+              run_root mkdir -p /etc/apparmor.d/local
+              run_root install -m 0644 "$tmp_local" /etc/apparmor.d/local/bwrap
+              rm -f "$tmp_local"
+              if need_cmd apparmor_parser; then
+                run_root apparmor_parser -r /etc/apparmor.d/bwrap || true
+              fi
+            else
+              profile_path="/etc/apparmor.d/faraday-bwrap"
+              log "Detected Ubuntu AppArmor userns restriction — installing scoped profile at $profile_path..."
+              tmp_prof="$(mktemp)"
+              cat >"$tmp_prof" <<EOF
 abi <abi/4.0>,
 include <tunables/global>
 
 profile faraday-bwrap ${bwrap_bin} flags=(unconfined) {
   userns,
+  capability net_admin,
+  network,
   include if exists <local/faraday-bwrap>
 }
 EOF
-        if [ "$(id -u)" -eq 0 ] || need_cmd sudo; then
-          run_root install -m 0644 "$tmp_prof" "$profile_path"
-          if need_cmd apparmor_parser; then
-            run_root apparmor_parser -r "$profile_path" || warn "apparmor_parser reload failed; try: sudo systemctl reload apparmor"
-          elif need_cmd systemctl; then
-            run_root systemctl reload apparmor || true
+              run_root install -m 0644 "$tmp_prof" "$profile_path"
+              rm -f "$tmp_prof"
+              if need_cmd apparmor_parser; then
+                run_root apparmor_parser -r "$profile_path" || true
+              fi
+            fi
+
+            # Re-verify live bwrap --unshare-net; if Ubuntu 24.04 kernel still blocks RTM_NEWADDR
+            # inside unprivileged userns (LP#2069526), apply persistent sysctl fallback.
+            if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
+              log "AppArmor still blocks bwrap loopback RTM_NEWADDR — applying /etc/sysctl.d/99-faraday-userns.conf fallback (auto_yes=${AUTO_YES})..."
+              tmp_sys="$(mktemp)"
+              printf 'kernel.apparmor_restrict_unprivileged_userns = 0\n' >"$tmp_sys"
+              run_root install -m 0644 "$tmp_sys" /etc/sysctl.d/99-faraday-userns.conf
+              rm -f "$tmp_sys"
+              run_root sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+            fi
+          else
+            warn "bwrap --unshare-net blocked by AppArmor and sudo unavailable; run with sudo or configure AppArmor for bwrap"
           fi
-        else
-          warn "Cannot install $profile_path without sudo; run: sudo cp '$tmp_prof' '$profile_path' && sudo apparmor_parser -r '$profile_path'"
         fi
-        rm -f "$tmp_prof"
       fi
     fi
   fi
@@ -235,9 +258,13 @@ ensure_path_hint() {
     *":${INSTALL_DIR}:"*) return 0 ;;
   esac
   export PATH="${INSTALL_DIR}:${PATH}"
+  case "$INSTALL_DIR" in
+    /tmp/*|/var/tmp/*) return 0 ;;
+  esac
   for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
     if [ -f "$rc" ]; then
       if ! grep -Fq "$INSTALL_DIR" "$rc" 2>/dev/null; then
+        # shellcheck disable=SC2016
         printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >>"$rc"
         log "Added ${INSTALL_DIR} to PATH in ${rc}"
       fi

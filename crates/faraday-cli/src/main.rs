@@ -1214,7 +1214,35 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
         let apparmor_restricts = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
-        if bwrap.is_err() || ll.is_err() || apparmor_restricts {
+        // Live-probe bwrap with --unshare-pid --unshare-net so hosts with a working scoped
+        // AppArmor profile report ready=true while broken userns/RTM_NEWADDR fails loudly.
+        let (bwrap_ns_ok, bwrap_ns_err) = match &bwrap {
+            Ok(bwrap_path) => match Command::new(bwrap_path)
+                .args([
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--unshare-pid",
+                    "--unshare-net",
+                    "--",
+                    "/bin/true",
+                ])
+                .output()
+            {
+                Ok(o) if o.status.success() => (true, String::new()),
+                Ok(o) => (
+                    false,
+                    String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                ),
+                Err(e) => (false, e.to_string()),
+            },
+            Err(_) => (false, "bwrap missing".to_string()),
+        };
+        if bwrap.is_err() || ll.is_err() || !bwrap_ns_ok {
             ready = false;
         }
         checks.push(serde_json::json!({
@@ -1229,12 +1257,17 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
         }));
         checks.push(serde_json::json!({
             "check": "Environment",
-            "ok": !apparmor_restricts,
+            "ok": bwrap_ns_ok,
             "detail": format!(
-                "{} | apparmor_restrict_unprivileged_userns={}{}",
+                "{} | apparmor_restrict_unprivileged_userns={} | bwrap_netns={}{}",
                 if is_wsl { "WSL2 Linux" } else { "Native Linux" },
                 apparmor_restricts,
-                if apparmor_restricts { " (fix: install scoped AppArmor profile via `curl -fsSL https://raw.githubusercontent.com/jdgafx/faraday/main/install.sh | sh` -> /etc/apparmor.d/faraday-bwrap)" } else { "" }
+                if bwrap_ns_ok { "OK" } else { "BLOCKED" },
+                if !bwrap_ns_ok {
+                    format!(" ({bwrap_ns_err}; fix: re-run install.sh or configure AppArmor/sysctl for bwrap)")
+                } else {
+                    String::new()
+                }
             ),
         }));
     }

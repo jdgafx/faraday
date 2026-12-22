@@ -1121,6 +1121,7 @@ mod tests {
         handle2.abort();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn uds_hmac_blocks_spoofed_peer_and_enforces_per_tool_and_budget() {
         let dir = tempfile::tempdir().unwrap();

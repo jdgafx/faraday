@@ -54,9 +54,22 @@ mod tests {
 
     #[test]
     fn non_interactive_environment_fails_closed_103() {
-        // Under automated tests (no controlling TTY attached), `/dev/tty` open fails closed.
-        // If a developer runs cargo test from an interactive shell with a real /dev/tty, skip check.
-        if OpenOptions::new().read(true).write(true).open("/dev/tty").is_err() {
+        #[cfg(unix)]
+        {
+            // Under automated tests (no controlling TTY attached), `/dev/tty` open fails closed.
+            // If a developer runs cargo test from an interactive shell with a real /dev/tty, skip check.
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")
+                .is_err()
+            {
+                let err = request_tty_approval("rm -rf foo", "HIGH").unwrap_err();
+                assert_eq!(err.exit_code(), 103);
+            }
+        }
+        #[cfg(not(unix))]
+        {
             let err = request_tty_approval("rm -rf foo", "HIGH").unwrap_err();
             assert_eq!(err.exit_code(), 103);
         }
