@@ -24,7 +24,7 @@ use faraday_sandbox::{
 use faraday_wire::serve_uds;
 use faraday_wire::{
     init_local_ca, rewrite_mcp_config, run_stdio_mcp_wrap, serve_tcp, tls_inspection_status,
-    EphemeralCa, LocalCaPaths, PhantomVault, WireState,
+    write_mcp_approval_grant, EphemeralCa, LocalCaPaths, PhantomVault, WireState,
 };
 use rand::RngCore;
 use std::fs;
@@ -108,6 +108,16 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long)]
         force: bool,
+    },
+    /// Authenticate an OAuth/subscription coding agent into its isolated `$FARADAY_HOME/homes/<agent>` overlay (never exposes host `~/.ssh`, `~/.aws`, or `~/.config/gcloud`).
+    Login {
+        /// Target agent preset (`claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`).
+        agent: String,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Optional custom login command override (e.g. `-- claude auth login`).
+        #[arg(last = true)]
+        cmd: Vec<String>,
     },
     /// Manage zero-alias PATH shims for all 10 coding agent binaries.
     Shim {
@@ -216,11 +226,19 @@ enum Commands {
         cmd: Vec<String>,
     },
     /// Direct /dev/tty interactive human approval gate (fails closed on piped agents).
+    /// Pass `--mcp-tool <name>` to mint a short-lived Ed25519-signed one-shot approval grant
+    /// that unlocks a Lethal-Trifecta-blocked MCP write tool across terminals.
     Approve {
         #[arg(long)]
-        action: String,
+        action: Option<String>,
         #[arg(long, default_value = "HIGH")]
         risk: String,
+        #[arg(long)]
+        mcp_tool: Option<String>,
+        #[arg(long)]
+        home: Option<PathBuf>,
+        #[arg(long, default_value_t = 120)]
+        ttl_secs: i64,
     },
     /// Run the automated 10-point live red-team acceptance suite (zero host writes).
     Selftest {
@@ -496,6 +514,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
             let preset_label = active_preset.map(|p| p.as_str()).unwrap_or("strict");
             let sandbox_home_overlay = active_preset.map(|p| faraday_home.join("homes").join(p.as_str()));
+            let approvals_dir = faraday_home.join("approvals");
+            fs::create_dir_all(&approvals_dir)?;
+            let signing_key = load_or_create_signing_key(&faraday_home)?;
+            let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+            fs::write(approvals_dir.join("pubkey.hex"), &pubkey_hex)?;
 
             let wire_tmp = tempfile::tempdir()?;
             let sock_path = wire_tmp.path().join("wire.sock");
@@ -503,7 +526,6 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let mut macos_proxy_port: Option<u16> = None;
 
             let wire_task = if policy.network.mode == NetworkMode::ProxyOnly {
-                let signing_key = load_or_create_signing_key(&faraday_home)?;
                 let state = Arc::new(WireState {
                     session_id: format!("run-{}", chrono::Utc::now().timestamp()),
                     policy: policy.clone(),
@@ -566,6 +588,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         ca_opt.as_deref(),
                         phantom_env,
                         sandbox_home_overlay.as_deref(),
+                        Some(approvals_dir.as_path()),
                     )?
                 }
                 #[cfg(target_os = "macos")]
@@ -647,6 +670,73 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 p.as_str()
             );
             Ok(0)
+        }
+        Commands::Login { agent, home, cmd } => {
+            let preset = AgentPreset::parse(&agent).ok_or_else(|| {
+                FaradayError::fail_closed(format!(
+                    "unknown agent '{agent}' (use claude|codex|gemini|agy|cursor|copilot|opencode|omp|generic)"
+                ))
+            })?;
+            let faraday_home = resolve_faraday_home(home.as_deref())?;
+            let overlay = faraday_home.join("homes").join(preset.as_str());
+            fs::create_dir_all(&overlay)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&overlay, fs::Permissions::from_mode(0o700));
+            }
+            let login_cmd: Vec<String> = if !cmd.is_empty() {
+                cmd
+            } else {
+                match preset {
+                    AgentPreset::Claude => vec!["claude".into(), "auth".into(), "login".into()],
+                    AgentPreset::Codex => vec!["codex".into(), "login".into()],
+                    AgentPreset::Agy => vec!["agy".into(), "login".into()],
+                    AgentPreset::Gemini => vec!["gemini".into()],
+                    AgentPreset::Copilot => vec!["gh".into(), "auth".into(), "login".into()],
+                    AgentPreset::Cursor => vec!["cursor".into(), "agent".into(), "login".into()],
+                    AgentPreset::OpenCode => vec!["opencode".into(), "auth".into(), "login".into()],
+                    AgentPreset::Omp => vec!["omp".into(), "login".into()],
+                    AgentPreset::Generic => {
+                        return Err(FaradayError::fail_closed(
+                            "pass a custom login command for `generic`, e.g. `faraday login generic -- my-agent login`",
+                        ));
+                    }
+                }
+            };
+            eprintln!(
+                "[faraday] Running host OAuth login into isolated overlay: {}",
+                overlay.display()
+            );
+            eprintln!(
+                "[faraday] Real host ~/.ssh, ~/.aws, and ~/.config/gcloud are NOT exposed; localhost OAuth callbacks work normally."
+            );
+            let mut c = Command::new(&login_cmd[0]);
+            c.args(&login_cmd[1..]);
+            c.env("HOME", &overlay);
+            c.env("XDG_CONFIG_HOME", overlay.join(".config"));
+            c.env("XDG_DATA_HOME", overlay.join(".local/share"));
+            c.env("XDG_CACHE_HOME", overlay.join(".cache"));
+            c.env("XDG_STATE_HOME", overlay.join(".local/state"));
+            for sock in ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DOCKER_HOST"] {
+                c.env_remove(sock);
+            }
+            let status = c.status().map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to launch login command '{}': {e}",
+                    login_cmd.join(" ")
+                ))
+            })?;
+            let rc = status.code().unwrap_or(EXIT_FAIL_CLOSED);
+            if rc == 0 {
+                eprintln!(
+                    "[faraday] Saved '{}' auth state in {}. Run `faraday run -- {}` to launch caged.",
+                    preset.as_str(),
+                    overlay.display(),
+                    preset.as_str()
+                );
+            }
+            Ok(rc)
         }
         Commands::Shim { action } => match action {
             ShimCmd::Enable { all: _, home } => {
@@ -935,10 +1025,40 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let status = c.status()?;
             Ok(status.code().unwrap_or(EXIT_FAIL_CLOSED))
         }
-        Commands::Approve { action, risk } => {
-            let approved = request_tty_approval(&action, &risk)?;
+        Commands::Approve {
+            action,
+            risk,
+            mcp_tool,
+            home,
+            ttl_secs,
+        } => {
+            let desc = match (&action, &mcp_tool) {
+                (Some(a), _) => a.clone(),
+                (None, Some(t)) => format!("Allow tainted MCP write tool '{t}' once (TTL {ttl_secs}s)"),
+                (None, None) => {
+                    return Err(FaradayError::fail_closed(
+                        "pass --action <description> or --mcp-tool <tool_name>",
+                    ));
+                }
+            };
+            let approved = request_tty_approval(&desc, &risk)?;
             if approved {
-                println!("APPROVED");
+                if let Some(tool) = mcp_tool {
+                    let faraday_home = resolve_faraday_home(home.as_deref())?;
+                    let sk = load_or_create_signing_key(&faraday_home)?;
+                    let grant_path = write_mcp_approval_grant(
+                        &faraday_home.join("approvals"),
+                        &sk,
+                        &tool,
+                        ttl_secs,
+                    )?;
+                    println!(
+                        "APPROVED (one-shot signed MCP grant for '{tool}', TTL {ttl_secs}s -> {})",
+                        grant_path.display()
+                    );
+                } else {
+                    println!("APPROVED");
+                }
                 Ok(0)
             } else {
                 println!("DENIED");
@@ -1114,7 +1234,7 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
                 "{} | apparmor_restrict_unprivileged_userns={}{}",
                 if is_wsl { "WSL2 Linux" } else { "Native Linux" },
                 apparmor_restricts,
-                if apparmor_restricts { " (fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)" } else { "" }
+                if apparmor_restricts { " (fix: install scoped AppArmor profile via `curl -fsSL https://raw.githubusercontent.com/jdgafx/faraday/main/install.sh | sh` -> /etc/apparmor.d/faraday-bwrap)" } else { "" }
             ),
         }));
     }

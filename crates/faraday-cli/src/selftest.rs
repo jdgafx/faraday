@@ -884,6 +884,7 @@ sys.exit(0)
                 None,
                 Vec::new(),
                 Some(overlay.path()),
+                None,
             )
             .map_err(|e| e.to_string())?;
             if rc != 0 || !overlay.path().join(".cache/agent.json").is_file() {

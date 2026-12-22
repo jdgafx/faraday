@@ -10,7 +10,10 @@ pub use dlp::{
     contains_secret, redact_outbound_payload, rule_count, scan_outbound_payload, DlpMatch,
     DlpReport,
 };
-pub use mcp::{check_http_mcp_endpoint, rewrite_mcp_config, run_stdio_mcp_wrap, McpFirewallState};
+pub use mcp::{
+    check_http_mcp_endpoint, rewrite_mcp_config, run_stdio_mcp_wrap, write_mcp_approval_grant,
+    McpFirewallState,
+};
 #[cfg(unix)]
 pub use proxy::serve_uds;
 pub use proxy::{serve_tcp, WireState};

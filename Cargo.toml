@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["New Dawn AI"]
-repository = "https://github.com/newdawn-ai/faraday"
+repository = "https://github.com/jdgafx/faraday"
 description = "Universal deterministic OS-kernel, network/MCP firewall, and MDM guardrails for AI coding agents."
 
 [workspace.dependencies]

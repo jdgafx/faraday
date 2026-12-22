@@ -1,0 +1,76 @@
+# Faraday one-command Windows installer — https://github.com/jdgafx/faraday
+# Usage:
+#   irm https://raw.githubusercontent.com/jdgafx/faraday/main/install.ps1 | iex
+param(
+    [string]$Repo = "jdgafx/faraday",
+    [string]$Version = "latest",
+    [string]$InstallDir = "$env:USERPROFILE\.local\bin",
+    [switch]$SkipWslBootstrap
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Log($Msg) { Write-Host "[faraday] $Msg" }
+
+if ($Version -eq "latest") {
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "faraday-installer" }
+    $Version = $release.tag_name
+}
+
+if (-not $Version) {
+    throw "Unable to resolve latest Faraday release tag from https://github.com/$Repo/releases"
+}
+
+$target = "x86_64-pc-windows-msvc"
+$archive = "faraday-$Version-$target.zip"
+$baseUrl = "https://github.com/$Repo/releases/download/$Version"
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("faraday-install-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+try {
+    $zipPath = Join-Path $tmpDir $archive
+    $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
+
+    Write-Log "Downloading Faraday $Version ($target)..."
+    Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $zipPath
+    Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath
+
+    $expected = (Get-Content $sumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($archive))$" } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
+    if (-not $expected) { throw "Checksum for $archive missing from SHA256SUMS.txt" }
+    $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+    if ($actual -ne $expected.ToLowerInvariant()) {
+        throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
+    }
+    Write-Log "SHA-256 verified: $actual"
+
+    Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+    $exe = Get-ChildItem -Path $tmpDir -Recurse -Filter "faraday.exe" | Select-Object -First 1
+    if (-not $exe) { throw "faraday.exe not found in archive" }
+
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item -Path $exe.FullName -Destination (Join-Path $InstallDir "faraday.exe") -Force
+    Write-Log "Installed faraday.exe to $InstallDir\faraday.exe"
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not ($userPath -split ';' | Where-Object { $_ -eq $InstallDir })) {
+        [Environment]::SetEnvironmentVariable("Path", "$InstallDir;$userPath", "User")
+        $env:Path = "$InstallDir;$env:Path"
+        Write-Log "Added $InstallDir to User PATH"
+    }
+
+    & (Join-Path $InstallDir "faraday.exe") --version
+    & (Join-Path $InstallDir "faraday.exe") doctor
+
+    if (-not $SkipWslBootstrap -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        & wsl.exe --status *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "Detected WSL2 — bootstrapping Faraday + bubblewrap inside default WSL2 distro..."
+            & wsl.exe -- sh -c "curl -fsSL https://raw.githubusercontent.com/$Repo/main/install.sh | sh -s -- --yes --version $Version"
+        }
+    }
+
+    Write-Log "Done! Open a new terminal and run: faraday doctor"
+}
+finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
+}

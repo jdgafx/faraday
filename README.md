@@ -18,36 +18,64 @@ flowchart LR
     C["faraday verify-diff / pkg / approve<br/>Anti-Reward-Hacking + 7d Cooldown + /dev/tty"] -.-> L
 ```
 
+## One-Command Install (Auto-Installs Runtime Deps)
+
+**Linux / macOS / WSL2** (downloads static release binary, verifies `SHA256SUMS.txt`, installs `bubblewrap` on Linux + scoped `/etc/apparmor.d/faraday-bwrap` on Ubuntu 24.04+, and runs `faraday doctor` + `faraday selftest`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jdgafx/faraday/main/install.sh | sh
+```
+
+**Windows (PowerShell)** (installs `faraday.exe` + auto-bootstraps inside WSL2 when available):
+
+```powershell
+irm https://raw.githubusercontent.com/jdgafx/faraday/main/install.ps1 | iex
+```
+
 ## Quickstart
 
 ```bash
-# Build static release binary (uses rustls; zero OpenSSL dependency)
-cargo build --release
-
 # 1. Check host readiness (kernel LSMs, toolchains, agents, quickstart commands)
-./target/release/faraday doctor
+faraday doctor
 
-# 2. Generate a starter policy tailored to your coding agent (claude|codex|gemini|agy|cursor|generic)
-./target/release/faraday init --preset claude
+# 2. (Optional, for OAuth/subscription agents like Claude Max, ChatGPT Codex, or agy)
+#    Authenticate once into an isolated $FARADAY_HOME/homes/<agent> overlay (never touches ~/.ssh or ~/.aws)
+faraday login claude
 
-# 3. Run any AI coding agent inside the Faraday cage (auto-detects preset, toolchains,
+# 3. Generate a starter policy tailored to your coding agent (claude|codex|gemini|agy|cursor|generic)
+faraday init --preset claude
+
+# 4. Run any AI coding agent inside the Faraday cage (auto-detects preset, toolchains,
 #    persistent $HOME overlay, phantom-vaulted API keys, and ephemeral RAM Root CA)
-./target/release/faraday run -- claude
+faraday run -- claude
 
-# 4. Run the automated 12-point live red-team & work-ready suite (ephemeral temp dirs; zero host writes)
-./target/release/faraday selftest
-./target/release/faraday selftest --json
+# 5. Approve a tainted MCP write tool once from a separate human terminal (Ed25519 signed, one-shot)
+faraday approve --mcp-tool github_post_comment
 
-# 5. Launch terminal-optimized management & real-time telemetry TUI (NO_COLOR supported)
-./target/release/faraday tui
-./target/release/faraday tui --render-once --tab overview --width 120 --height 36
+# 6. Run the automated 12-point live red-team & work-ready suite (ephemeral temp dirs; zero host writes)
+faraday selftest
+faraday selftest --json
 
-# 6. Launch embedded localhost-only Web GUI & real-time SSE console (zero external CDN deps)
-./target/release/faraday ui --port 48110
+# 7. Launch terminal-optimized management & real-time telemetry TUI (NO_COLOR supported)
+faraday tui
 
-# 7. Export fail-closed enterprise MDM bundles for all 9 harnesses + Agent Plugins 1.1.0
-./target/release/faraday mdm export --out ./dist/mdm
+# 8. Launch embedded localhost-only Web GUI & real-time SSE console (zero external CDN deps)
+faraday ui --port 48110
+
+# 9. Export fail-closed enterprise MDM bundles for all 9 harnesses + Agent Plugins 1.1.0
+faraday mdm export --out ./dist/mdm
 ```
+
+<details>
+<summary>Build from source (requires Rust 1.80+)</summary>
+
+```bash
+git clone https://github.com/jdgafx/faraday.git
+cd faraday && cargo build --release
+./target/release/faraday doctor && ./target/release/faraday selftest
+```
+
+</details>
 
 ## Interfaces (Single Static Binary)
 

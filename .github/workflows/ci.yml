@@ -40,6 +40,8 @@ jobs:
           ./target/release/faraday init --preset claude --out /tmp/faraday-ci-home/faraday.yaml --force
           ./target/release/faraday tui --render-once --tab overview --width 120 --height 32 --no-color
           ./target/release/faraday mdm export --out /tmp/faraday-mdm-ci
+          sh -n ./install.sh
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck ./install.sh; fi
 
       - name: Anti-reward-hacking diff gate (PRs)
         if: github.event_name == 'pull_request'
@@ -55,10 +57,18 @@ jobs:
         run: |
           cargo build --release
           cargo test --workspace
-      - name: Verify doctor & Seatbelt deny-last dry-run report
+      - name: Verify doctor, Seatbelt deny-last dry-run & live macOS Seatbelt enforcement
         run: |
           ./target/release/faraday doctor --json --home /tmp/faraday-mac-home
           ./target/release/faraday run --dry-run -v -- true | grep -q "deny-lsopen"
+          mkdir -p /tmp/faraday-mac-ws
+          printf "CANARY_MAC_ENV=top_secret_value\n" > /tmp/faraday-mac-ws/.env
+          ./target/release/faraday run --no-snapshot --preset strict --home /tmp/faraday-mac-home --workspace /tmp/faraday-mac-ws -- /usr/bin/true
+          if ./target/release/faraday run --no-snapshot --preset strict --home /tmp/faraday-mac-home --workspace /tmp/faraday-mac-ws -- /bin/cat /tmp/faraday-mac-ws/.env >/dev/null 2>&1; then
+            echo "FAIL: Seatbelt allowed reading .env!" >&2
+            exit 1
+          fi
+          echo "PASS: live macOS Seatbelt allowed /usr/bin/true and blocked .env read"
 
   windows:
     name: Windows (build, workspace tests & backend probe)
@@ -70,7 +80,8 @@ jobs:
         run: |
           cargo build --release
           cargo test --workspace
-      - name: Verify CLI version & doctor probe
+      - name: Verify CLI version, doctor probe & 9-harness MDM export
         run: |
           ./target/release/faraday.exe --version
           ./target/release/faraday.exe doctor --json --home "$env:TEMP\\faraday-win-home" || exit 0
+          ./target/release/faraday.exe mdm export --out "$env:TEMP\\faraday-win-mdm"

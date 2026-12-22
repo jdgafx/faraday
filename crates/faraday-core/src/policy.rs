@@ -324,6 +324,8 @@ fn default_strip_all_except() -> Vec<String> {
         "PIP_CERT",
         "RUSTUP_HOME",
         "CARGO_HOME",
+        "FARADAY_MCP_TRUSTED_READ_TOOLS",
+        "FARADAY_MCP_INTERACTIVE_APPROVE",
     ]
     .into_iter()
     .map(String::from)

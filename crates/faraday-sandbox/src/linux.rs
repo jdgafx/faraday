@@ -12,12 +12,15 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -46,19 +49,36 @@ pub struct InnerSpec {
     pub extra_rw_paths: Vec<PathBuf>,
 }
 
-/// RAII guard that ignores `SIGINT`/`SIGQUIT` in the parent while the sandboxed child owns
-/// the foreground terminal (so `Ctrl-C` interrupts the agent instead of killing Faraday and
-/// skipping `StubGuard` cleanup).
+static TERM_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_term_signal(_sig: libc::c_int) {
+    TERM_SIGNAL_RECEIVED.store(true, Ordering::SeqCst);
+}
+
+/// RAII guard that ignores `SIGINT`/`SIGQUIT` (so Ctrl-C interrupts only the foreground child)
+/// and traps `SIGTERM`/`SIGHUP` so the parent forwards termination to `bwrap` and runs
+/// `StubGuard` cleanup cleanly without leaving empty placeholder files in the host repo.
 struct SignalIgnoreGuard {
     old_int: libc::sighandler_t,
     old_quit: libc::sighandler_t,
+    old_term: libc::sighandler_t,
+    old_hup: libc::sighandler_t,
 }
 
 impl SignalIgnoreGuard {
     fn install() -> Self {
+        TERM_SIGNAL_RECEIVED.store(false, Ordering::SeqCst);
+        let handler = handle_term_signal as *const () as libc::sighandler_t;
         let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
         let old_quit = unsafe { libc::signal(libc::SIGQUIT, libc::SIG_IGN) };
-        Self { old_int, old_quit }
+        let old_term = unsafe { libc::signal(libc::SIGTERM, handler) };
+        let old_hup = unsafe { libc::signal(libc::SIGHUP, handler) };
+        Self {
+            old_int,
+            old_quit,
+            old_term,
+            old_hup,
+        }
     }
 }
 
@@ -67,29 +87,142 @@ impl Drop for SignalIgnoreGuard {
         unsafe {
             libc::signal(libc::SIGINT, self.old_int);
             libc::signal(libc::SIGQUIT, self.old_quit);
+            libc::signal(libc::SIGTERM, self.old_term);
+            libc::signal(libc::SIGHUP, self.old_hup);
         }
     }
 }
 
-/// Tracks empty stub files/dirs temporarily created on the host so `bwrap --ro-bind`
-/// can lock non-existent intra-repo paths (`.envrc`, `.claude`, etc.) and clean them up
-/// automatically on drop so `git status` stays spotless.
+fn stub_coord_dir(workspace_root: &Path) -> PathBuf {
+    use sha2::Digest;
+    let uid = unsafe { libc::getuid() };
+    let mut h = Sha256::new();
+    h.update(workspace_root.as_os_str().as_bytes());
+    let key = &hex::encode(h.finalize())[..16];
+    std::env::temp_dir().join(format!("faraday-stubs-{uid}-{key}"))
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn with_stub_lock<T, F: FnOnce() -> Result<T>>(coord_dir: &Path, f: F) -> Result<T> {
+    fs::create_dir_all(coord_dir)?;
+    let _ = fs::set_permissions(coord_dir, fs::Permissions::from_mode(0o700));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(coord_dir.join("lock"))?;
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "flock('{}') failed: {}",
+            coord_dir.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    let res = f();
+    let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+    res
+}
+
+fn prune_dead_pids(coord_dir: &Path) -> usize {
+    let mut alive = 0usize;
+    if let Ok(entries) = fs::read_dir(coord_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if let Some(pid_str) = s.strip_suffix(".pid") {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    if is_pid_alive(pid) {
+                        alive += 1;
+                    } else {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+    alive
+}
+
+fn cleanup_manifest_stubs(coord_dir: &Path) {
+    let manifest = coord_dir.join("stubs.manifest");
+    if let Ok(raw) = fs::read_to_string(&manifest) {
+        let mut paths: Vec<PathBuf> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        paths.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in paths {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir(&path);
+                } else if meta.is_file() && meta.len() == 0 {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        let _ = fs::remove_file(&manifest);
+    }
+}
+
+/// Refcounted, `flock`-coordinated guard for temporary 0-byte RO mount stubs.
+/// - Safe for concurrent `faraday run` processes in the same workspace (no `EEXIST` collision).
+/// - Automatically recovers and cleans stale stubs left by a prior `SIGKILL`.
+/// - Only the last active `faraday run` on the workspace removes the empty stubs.
 struct StubGuard {
-    created_paths: Vec<PathBuf>,
+    coord_dir: PathBuf,
+    pid_file: PathBuf,
+}
+
+impl StubGuard {
+    fn acquire(workspace_root: &Path) -> Result<Self> {
+        let coord_dir = stub_coord_dir(workspace_root);
+        let pid_file = coord_dir.join(format!("{}.pid", std::process::id()));
+        with_stub_lock(&coord_dir, || {
+            if prune_dead_pids(&coord_dir) == 0 {
+                cleanup_manifest_stubs(&coord_dir);
+            }
+            fs::write(&pid_file, b"active")?;
+            Ok(())
+        })?;
+        Ok(Self {
+            coord_dir,
+            pid_file,
+        })
+    }
+
+    fn record_created(&self, path: &Path) -> Result<()> {
+        let manifest = self.coord_dir.join("stubs.manifest");
+        let existing = fs::read_to_string(&manifest).unwrap_or_default();
+        let line = path.display().to_string();
+        if !existing.lines().any(|l| l == line) {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&manifest)?;
+            writeln!(f, "{line}")?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for StubGuard {
     fn drop(&mut self) {
-        // Remove in reverse order (deepest paths first), only if still empty!
-        for path in self.created_paths.iter().rev() {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.is_dir() {
-                    let _ = fs::remove_dir(path);
-                } else if meta.is_file() && meta.len() == 0 {
-                    let _ = fs::remove_file(path);
-                }
+        let _ = with_stub_lock(&self.coord_dir, || {
+            let _ = fs::remove_file(&self.pid_file);
+            if prune_dead_pids(&self.coord_dir) == 0 {
+                cleanup_manifest_stubs(&self.coord_dir);
             }
-        }
+            Ok(())
+        });
     }
 }
 
@@ -110,6 +243,10 @@ pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "setns",
     "bpf",
     "kexec_load",
+    "userfaultfd",
+    "perf_event_open",
+    "clone(CLONE_NEWUSER)",
+    "clone3(ENOSYS)",
     "ioctl(TIOCSTI)",
     "ioctl(TIOCLINUX)",
 ];
@@ -426,12 +563,14 @@ pub fn run_linux_sandbox(
         ssl_cert_file,
         extra_env,
         None,
+        None,
     )
 }
 
 /// Full Linux sandbox launcher supporting an optional persistent per-agent `$HOME` overlay
-/// (stored under `FARADAY_HOME/homes/<preset>`) so agents keep caches/settings cleanly without
-/// ever seeing real host `~/.ssh`, `~/.aws`, `~/.config/gcloud`, or `~/.kube`.
+/// (stored under `FARADAY_HOME/homes/<preset>`) and read-only host approvals directory
+/// (`/run/faraday/approvals`) so agents keep caches/settings cleanly without ever seeing
+/// real host `~/.ssh`, `~/.aws`, `~/.config/gcloud`, or `~/.kube`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_linux_sandbox_with_home(
     policy: &Policy,
@@ -441,8 +580,9 @@ pub fn run_linux_sandbox_with_home(
     wire_sock_path: Option<&Path>,
     bridge_hmac_key_hex: &str,
     ssl_cert_file: Option<&Path>,
-    extra_env: Vec<(String, String)>,
+    mut extra_env: Vec<(String, String)>,
     sandbox_home_overlay: Option<&Path>,
+    approvals_dir: Option<&Path>,
 ) -> Result<i32> {
     if command.is_empty() {
         return Err(FaradayError::fail_closed("no command specified"));
@@ -511,6 +651,15 @@ pub fn run_linux_sandbox_with_home(
         }
     }
 
+    if let Some(adir) = approvals_dir {
+        if adir.is_dir() {
+            extra_env.push((
+                "FARADAY_MCP_APPROVAL_DIR".to_string(),
+                sandbox_run_dir.join("approvals").display().to_string(),
+            ));
+        }
+    }
+
     let spec = InnerSpec {
         workspace_root: workspace_root.to_path_buf(),
         home_dir: home_dir.clone(),
@@ -536,9 +685,7 @@ pub fn run_linux_sandbox_with_home(
     )?;
     fs::set_permissions(&spec_host_path, fs::Permissions::from_mode(0o600))?;
 
-    let mut stub_guard = StubGuard {
-        created_paths: Vec::new(),
-    };
+    let stub_guard = StubGuard::acquire(workspace_root)?;
 
     let mut cmd = Command::new(&bwrap);
     cmd.arg("--unshare-pid")
@@ -626,16 +773,14 @@ pub fn run_linux_sandbox_with_home(
     }
 
     // Bind-mount intra-repo read_only_subpaths as read-only AFTER workspace R/W bind.
-    for sub in policy.effective_read_only_subpaths(allow_test_edits) {
-        let abs = workspace_root.join(&sub);
-        if abs.exists() {
-            cmd.arg("--ro-bind").arg(&abs).arg(&abs);
-        } else {
-            // Protect non-existent subpath so the agent cannot create `.envrc`,
-            // `.git/hooks/pre-commit`, or `.claude/settings.local.json` inside the repo!
-            if let Some(parent) = abs.parent() {
+    // Coordinated under per-workspace flock so parallel `faraday run` sessions never collide.
+    with_stub_lock(&stub_guard.coord_dir, || {
+        for sub in policy.effective_read_only_subpaths(allow_test_edits) {
+            let abs = workspace_root.join(&sub);
+            if abs.exists() {
+                cmd.arg("--ro-bind").arg(&abs).arg(&abs);
+            } else if let Some(parent) = abs.parent() {
                 if !parent.exists() {
-                    // Only create parent stubs inside workspace_root
                     if parent.starts_with(workspace_root) {
                         let mut to_create = Vec::new();
                         let mut cur = parent.to_path_buf();
@@ -648,13 +793,16 @@ pub fn run_linux_sandbox_with_home(
                             }
                         }
                         for p in to_create.into_iter().rev() {
-                            fs::create_dir(&p).map_err(|e| {
-                                FaradayError::fail_closed(format!(
-                                    "failed to create RO parent stub '{}': {e}",
-                                    p.display()
-                                ))
-                            })?;
-                            stub_guard.created_paths.push(p);
+                            match fs::create_dir(&p) {
+                                Ok(()) => stub_guard.record_created(&p)?,
+                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                                Err(e) => {
+                                    return Err(FaradayError::fail_closed(format!(
+                                        "failed to create RO parent stub '{}': {e}",
+                                        p.display()
+                                    )))
+                                }
+                            }
                         }
                     } else {
                         return Err(FaradayError::fail_closed(format!(
@@ -664,28 +812,35 @@ pub fn run_linux_sandbox_with_home(
                 }
                 if parent.exists() {
                     if looks_like_file_subpath(&sub) {
-                        File::create(&abs).map_err(|e| {
-                            FaradayError::fail_closed(format!(
-                                "failed to create RO file stub '{}': {e}",
-                                abs.display()
-                            ))
-                        })?;
-                        stub_guard.created_paths.push(abs.clone());
+                        match fs::OpenOptions::new().write(true).create_new(true).open(&abs) {
+                            Ok(_) => stub_guard.record_created(&abs)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "failed to create RO file stub '{}': {e}",
+                                    abs.display()
+                                )))
+                            }
+                        }
                         cmd.arg("--ro-bind").arg(&empty_ro_file).arg(&abs);
                     } else {
-                        fs::create_dir(&abs).map_err(|e| {
-                            FaradayError::fail_closed(format!(
-                                "failed to create RO dir stub '{}': {e}",
-                                abs.display()
-                            ))
-                        })?;
-                        stub_guard.created_paths.push(abs.clone());
+                        match fs::create_dir(&abs) {
+                            Ok(()) => stub_guard.record_created(&abs)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "failed to create RO dir stub '{}': {e}",
+                                    abs.display()
+                                )))
+                            }
+                        }
                         cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&abs);
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Mask existing intra-repo secret files (`.env`, `.env.*`, `*.local.json`) with chmod 0000 sentinel.
     let globset = build_repo_deny_globset(policy)?;
@@ -716,6 +871,13 @@ pub fn run_linux_sandbox_with_home(
             .arg(ca_path)
             .arg(sandbox_run_dir.join("ca/ca.pem"));
     }
+    if let Some(adir) = approvals_dir {
+        if adir.is_dir() {
+            cmd.arg("--ro-bind")
+                .arg(adir)
+                .arg(sandbox_run_dir.join("approvals"));
+        }
+    }
 
     cmd.arg("--chdir").arg(workspace_root);
     cmd.arg("--").arg(&sandbox_self);
@@ -737,12 +899,28 @@ pub fn run_linux_sandbox_with_home(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    // Ignore SIGINT/SIGQUIT in parent while child owns foreground TTY so Ctrl-C interrupts
-    // the agent's current generation instead of killing Faraday and leaking mount stubs.
+    // Ignore SIGINT/SIGQUIT and trap SIGTERM/SIGHUP so child termination always returns
+    // through `StubGuard::drop()` and cleans up empty host mount stubs.
     let _sig_guard = SignalIgnoreGuard::install();
-    let status = cmd
-        .status()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| FaradayError::fail_closed(format!("failed to execute bwrap: {e}")))?;
+    let mut forwarded_term = false;
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| FaradayError::fail_closed(format!("failed waiting on bwrap: {e}")))?
+        {
+            break st;
+        }
+        if !forwarded_term && TERM_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
+            forwarded_term = true;
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
 
     // Explicitly drop stub_guard after bwrap exits so empty mountpoints are removed.
     drop(stub_guard);
@@ -1354,6 +1532,8 @@ fn blocked_syscall_numbers() -> Vec<u32> {
             libc::SYS_setns as u32,
             libc::SYS_bpf as u32,
             libc::SYS_kexec_load as u32,
+            libc::SYS_userfaultfd as u32,
+            libc::SYS_perf_event_open as u32,
         ]
     }
 }
@@ -1424,6 +1604,57 @@ fn apply_seccomp_bpf() -> Result<()> {
             k: eperm_ret,
         });
     }
+
+    // Block clone3 with ENOSYS so glibc cleanly falls back to clone(), where we can inspect
+    // flags & CLONE_NEWUSER (clone3 passes flags via user pointer).
+    const SYS_CLONE3: u32 = 435;
+    let enosys_ret = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 0,
+        jf: 1,
+        k: SYS_CLONE3,
+    });
+    filter.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: enosys_ret,
+    });
+
+    // Block clone() with CLONE_NEWUSER (0x1000_0000) to prevent nested user namespaces.
+    const BPF_JSET: u16 = 0x40;
+    const CLONE_NEWUSER: u32 = 0x1000_0000;
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        jt: 0,
+        jf: 4,
+        k: libc::SYS_clone as u32,
+    });
+    filter.push(SockFilter {
+        code: BPF_LD | BPF_W | BPF_ABS,
+        jt: 0,
+        jf: 0,
+        k: 16, // struct seccomp_data.args[0] (clone flags) low 32 bits
+    });
+    filter.push(SockFilter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt: 0,
+        jf: 1,
+        k: CLONE_NEWUSER,
+    });
+    filter.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: eperm_ret,
+    });
+    filter.push(SockFilter {
+        code: BPF_RET | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    });
 
     // Block terminal keystroke injection ioctls (TIOCSTI=0x5412, TIOCLINUX=0x541C)
     // without breaking interactive TUIs (keeps controlling TTY intact unlike --new-session).

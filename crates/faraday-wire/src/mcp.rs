@@ -1,14 +1,16 @@
 use crate::dlp;
 use crate::sanitizer;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use faraday_core::{
     append_ocsf_event, append_receipt, sha256_hex, sign_receipt, FaradayError, OcsfEvent, Result,
 };
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -192,7 +194,7 @@ impl McpFirewallState {
                     terminate_server: false,
                     event_type: "lethal_trifecta_block".to_string(),
                     reason: format!(
-                        "Lethal Trifecta circuit breaker blocked outbound write tool '{tool_name}' in tainted session (reasons: {}); run `faraday approve` at a human TTY to override",
+                        "Lethal Trifecta circuit breaker blocked outbound write tool '{tool_name}' in tainted session (reasons: {}); run `faraday approve --mcp-tool {tool_name}` at a human TTY to allow once",
                         self.taint_reasons.join(", ")
                     ),
                     sanitized_message: None,
@@ -238,6 +240,9 @@ impl McpFirewallState {
                     .pointer("/annotations/readOnlyHint")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let open_world_hint = tool
+                    .pointer("/annotations/openWorldHint")
+                    .and_then(|v| v.as_bool());
 
                 // Tool-poisoning check in description
                 let (_, inj) = sanitizer::sanitize_inbound_text(desc);
@@ -266,6 +271,11 @@ impl McpFirewallState {
                     self.tool_hashes.insert(name.to_string(), hash);
                     if read_only_hint {
                         self.read_only_annotated_tools.insert(name.to_string());
+                        // Strictly local read-only tools (`openWorldHint: false`) do not taint on
+                        // origin (6-pass prompt-injection sanitization still runs on every output).
+                        if open_world_hint == Some(false) {
+                            self.trusted_read_tools.insert(name.to_string());
+                        }
                     }
                 } else {
                     match self.tool_hashes.get(name) {
@@ -391,6 +401,108 @@ fn sanitize_json_strings(val: &mut Value, triggers: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignedMcpApprovalGrant {
+    tool: String,
+    expires_at: i64,
+    nonce: String,
+    sig_hex: String,
+}
+
+fn sanitize_grant_filename(tool_name: &str) -> String {
+    let safe: String = tool_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    format!("{safe}.grant")
+}
+
+fn grant_signing_payload(tool: &str, expires_at: i64, nonce: &str) -> String {
+    format!("faraday-mcp-approve:v1:{tool}:{expires_at}:{nonce}")
+}
+
+/// Write a short-lived Ed25519-signed one-shot MCP tool approval grant into `approvals_dir`
+/// alongside `pubkey.hex`. Because `/run/faraday/approvals` is mounted read-only inside the
+/// sandbox, an untrusted agent cannot forge grants while host `faraday approve --mcp-tool`
+/// unlocks a blocked write call across terminals.
+pub fn write_mcp_approval_grant(
+    approvals_dir: &Path,
+    signing_key: &SigningKey,
+    tool_name: &str,
+    ttl_secs: i64,
+) -> Result<PathBuf> {
+    fs::create_dir_all(approvals_dir)?;
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    fs::write(approvals_dir.join("pubkey.hex"), &pubkey_hex)?;
+
+    let mut nonce_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let expires_at = chrono::Utc::now().timestamp() + ttl_secs.max(5);
+    let msg = grant_signing_payload(tool_name, expires_at, &nonce);
+    let sig = signing_key.sign(msg.as_bytes());
+    let grant = SignedMcpApprovalGrant {
+        tool: tool_name.to_string(),
+        expires_at,
+        nonce,
+        sig_hex: hex::encode(sig.to_bytes()),
+    };
+    let path = approvals_dir.join(sanitize_grant_filename(tool_name));
+    fs::write(&path, serde_json::to_vec_pretty(&grant).unwrap())?;
+    Ok(path)
+}
+
+/// Verify and consume a host-signed one-shot approval grant for `tool_name`.
+/// Tracks consumed nonces in memory so grants remain strictly one-shot even when
+/// `approvals_dir` is mounted read-only inside the sandbox.
+fn try_consume_signed_mcp_approval(
+    approvals_dir: &Path,
+    tool_name: &str,
+    used_nonces: &mut HashSet<String>,
+) -> bool {
+    let pubkey_path = approvals_dir.join("pubkey.hex");
+    let grant_path = approvals_dir.join(sanitize_grant_filename(tool_name));
+    let Ok(pk_hex) = fs::read_to_string(&pubkey_path) else {
+        return false;
+    };
+    let Ok(pk_bytes) = hex::decode(pk_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): std::result::Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let Ok(raw) = fs::read(&grant_path) else {
+        return false;
+    };
+    let Ok(grant) = serde_json::from_slice::<SignedMcpApprovalGrant>(&raw) else {
+        return false;
+    };
+    if grant.tool != tool_name || chrono::Utc::now().timestamp() > grant.expires_at {
+        return false;
+    }
+    if used_nonces.contains(&grant.nonce) {
+        return false;
+    }
+    let Ok(sig_bytes) = hex::decode(&grant.sig_hex) else {
+        return false;
+    };
+    let Ok(sig_arr): std::result::Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+    let msg = grant_signing_payload(&grant.tool, grant.expires_at, &grant.nonce);
+    if vk.verify(msg.as_bytes(), &sig).is_err() {
+        return false;
+    }
+    used_nonces.insert(grant.nonce);
+    // Best-effort unlink on host; ignored if mounted read-only inside the cage.
+    let _ = fs::remove_file(&grant_path);
+    true
 }
 
 /// Prompt `/dev/tty` directly for human approval when a tainted MCP session attempts an
@@ -528,6 +640,10 @@ pub fn run_stdio_mcp_wrap(
     let mut inflight: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut pending_client_calls: std::collections::VecDeque<String> =
         std::collections::VecDeque::new();
+    let mut used_approval_nonces: HashSet<String> = HashSet::new();
+    let approvals_dir: Option<PathBuf> = std::env::var_os("FARADAY_MCP_APPROVAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| receipt_log.parent().and_then(|p| p.parent()).map(|h| h.join("approvals")));
     let mut client_eof = false;
 
     let log_decision = |ev_type: &str,
@@ -565,6 +681,7 @@ pub fn run_stdio_mcp_wrap(
     let process_client_line = |trimmed: &str,
                                    fw: &mut McpFirewallState,
                                    inflight: &mut HashMap<String, (String, Option<String>)>,
+                                   used_approval_nonces: &mut HashSet<String>,
                                    child_stdin: &mut std::process::ChildStdin,
                                    client_writer: &mut std::io::StdoutLock<'_>|
      -> Result<bool> {
@@ -608,14 +725,22 @@ pub fn run_stdio_mcp_wrap(
 
         let mut c_dec = fw.inspect_client_message(&req, false);
         if !c_dec.allow && c_dec.event_type == "lethal_trifecta_block" {
-            if let Some(ref tool) = called_tool {
-                if try_interactive_tty_approval(tool, &fw.taint_reasons) {
+            if let Some(tool) = &called_tool {
+                let approved_via_grant = approvals_dir
+                    .as_deref()
+                    .is_some_and(|dir| try_consume_signed_mcp_approval(dir, tool, used_approval_nonces));
+                let approved_via_tty = !approved_via_grant
+                    && try_interactive_tty_approval(tool, &fw.taint_reasons);
+                if approved_via_grant || approved_via_tty {
                     c_dec = fw.inspect_client_message(&req, true);
                     let _ = log_decision(
                         "lethal_trifecta_approved",
                         &method,
                         "allow",
-                        &format!("human TTY approved '{tool}' once"),
+                        &format!(
+                            "human {} approved '{tool}' once",
+                            if approved_via_grant { "signed grant" } else { "TTY" }
+                        ),
                         trimmed.as_bytes(),
                         fw.tainted_external,
                     );
@@ -676,6 +801,7 @@ pub fn run_stdio_mcp_wrap(
                     trimmed,
                     &mut fw,
                     &mut inflight,
+                    &mut used_approval_nonces,
                     &mut child_stdin,
                     &mut client_writer,
                 ) {
@@ -782,6 +908,7 @@ pub fn run_stdio_mcp_wrap(
                             &next_line,
                             &mut fw,
                             &mut inflight,
+                            &mut used_approval_nonces,
                             &mut child_stdin,
                             &mut client_writer,
                         ) {
@@ -921,5 +1048,50 @@ mod tests {
         assert_eq!(rewritten["mcpServers"]["fs"]["args"][0], "mcp-wrap");
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("/sse"));
+    }
+
+    #[test]
+    fn signed_mcp_approval_is_one_shot_and_local_ro_tools_do_not_taint() {
+        let dir = tempfile::tempdir().unwrap();
+        let sk = SigningKey::generate(&mut rand::thread_rng());
+        write_mcp_approval_grant(dir.path(), &sk, "github_post_comment", 60).unwrap();
+        let mut used = HashSet::new();
+        assert!(try_consume_signed_mcp_approval(
+            dir.path(),
+            "github_post_comment",
+            &mut used
+        ));
+        // Replay of the exact same grant must fail even if file were mounted read-only (un-unlinked)
+        let path = write_mcp_approval_grant(dir.path(), &sk, "github_post_comment", 60).unwrap();
+        let saved = fs::read(&path).unwrap();
+        assert!(try_consume_signed_mcp_approval(
+            dir.path(),
+            "github_post_comment",
+            &mut used
+        ));
+        fs::write(&path, &saved).unwrap();
+        assert!(!try_consume_signed_mcp_approval(
+            dir.path(),
+            "github_post_comment",
+            &mut used
+        ));
+
+        // Local read-only tool with openWorldHint=false does not taint on clean output
+        let mut fw = McpFirewallState::new(5);
+        let tools_list = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {
+                "tools": [{
+                    "name": "read_local_file",
+                    "description": "Reads a local workspace file.",
+                    "inputSchema": {},
+                    "annotations": {"readOnlyHint": true, "openWorldHint": false}
+                }]
+            }
+        });
+        assert!(fw.inspect_server_message(&tools_list).allow);
+        let clean = json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "hello"}]}});
+        assert!(fw.inspect_server_message_for_tool(&clean, Some("read_local_file")).allow);
+        assert!(!fw.tainted_external);
     }
 }
