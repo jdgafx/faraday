@@ -179,7 +179,9 @@ fn validate_snapshot_id(id: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Resolve a snapshot by explicit id, or workspace-scoped `LATEST-<key>` (falling back to global `LATEST`).
+/// Resolve a snapshot by explicit id, or strictly workspace-scoped `LATEST-<key>`.
+/// NEVER falls back to another workspace's snapshot when a workspace is known (prevents
+/// `faraday undo` in repo B from overwriting or deleting files in repo A!).
 pub fn load_snapshot_for_workspace(
     faraday_home: &Path,
     workspace: Option<&Path>,
@@ -188,14 +190,17 @@ pub fn load_snapshot_for_workspace(
     let snap_id = match id {
         Some(s) => validate_snapshot_id(s)?,
         None => {
-            let ws_latest = workspace.map(|w| {
-                snapshots_root(faraday_home).join(format!("LATEST-{}", workspace_key(w)))
-            });
-            let chosen = ws_latest
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| snapshots_root(faraday_home).join("LATEST"));
-            let raw_id = fs::read_to_string(&chosen)
-                .map_err(|_| FaradayError::fail_closed("no snapshot found (missing LATEST)"))?;
+            let chosen = if let Some(ws) = workspace {
+                snapshots_root(faraday_home).join(format!("LATEST-{}", workspace_key(ws)))
+            } else {
+                snapshots_root(faraday_home).join("LATEST")
+            };
+            let raw_id = fs::read_to_string(&chosen).map_err(|_| {
+                FaradayError::fail_closed(format!(
+                    "no snapshot found for this workspace (missing {}); pass --id <snap-id> to select explicitly",
+                    chosen.file_name().and_then(|n| n.to_str()).unwrap_or("LATEST")
+                ))
+            })?;
             validate_snapshot_id(&raw_id)?
         }
     };
@@ -206,10 +211,10 @@ pub fn load_snapshot_for_workspace(
         .map_err(|e| FaradayError::fail_closed(format!("invalid snapshot meta: {e}")))
 }
 
-/// Resolve a snapshot by id or `LATEST`.
+/// Resolve a snapshot by id or git-root-scoped `LATEST-<ws_key>`.
 pub fn load_snapshot(faraday_home: &Path, id: Option<&str>) -> Result<SnapshotMeta> {
-    let cwd = std::env::current_dir().ok();
-    load_snapshot_for_workspace(faraday_home, cwd.as_deref(), id)
+    let ws_root = crate::resolve_workspace_root(None).ok();
+    load_snapshot_for_workspace(faraday_home, ws_root.as_deref(), id)
 }
 
 /// Produce a unified diff between the snapshot and the current workspace.

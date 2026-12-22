@@ -82,7 +82,7 @@ fn is_lockfile(path: &str) -> bool {
 fn assertion_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(\bassert(_eq|_ne)?!?\s*\(|\bexpect\s*\(|#\[\s*test\s*\]|\bdef\s+test_|\bit\s*\(|\btest\s*\()").unwrap()
+        Regex::new(r"(\bassert(_eq|_ne)?!?\s*\(|\bassert\s+\S|\bself\.assert\w+\s*\(|\bexpect\s*\(|#\[\s*test\s*\]|\bdef\s+test_|\bit\s*\(|\btest\s*\()").unwrap()
     })
 }
 

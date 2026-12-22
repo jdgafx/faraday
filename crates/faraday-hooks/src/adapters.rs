@@ -125,33 +125,35 @@ pub fn extract_command_from_stdin(raw: &str) -> String {
                 return s.to_string();
             }
         }
-        // Skip non-shell file/search tools when no command field is present.
-        let tool_name = val
+        // Only inspect non-command JSON payloads when the tool is actually a shell/exec tool
+        // (avoids false positives when writing SQL migrations, docs, or subagent prompts via
+        // Write/Edit/write_to_file/replace_file_content/Task/NotebookEdit/WebFetch/MCP tools).
+        if let Some(tool_name) = val
             .get("tool_name")
             .or_else(|| val.get("tool"))
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(
-            tool_name.as_str(),
-            "read"
-                | "write"
-                | "edit"
-                | "multiedit"
-                | "glob"
-                | "grep"
-                | "ls"
-                | "read_file"
-                | "write_file"
-                | "edit_file"
-                | "view_file"
-                | "list_dir"
-                | "find_by_name"
-                | "grep_search"
-        ) {
-            return String::new();
+        {
+            let lc = tool_name.to_ascii_lowercase();
+            let is_shell_tool = matches!(
+                lc.as_str(),
+                "bash"
+                    | "sh"
+                    | "shell"
+                    | "run_command"
+                    | "terminal"
+                    | "exec"
+                    | "execute"
+                    | "cmd"
+                    | "powershell"
+                    | "computer"
+            ) || lc.contains("bash")
+                || lc.contains("shell")
+                || lc.contains("terminal");
+            if !is_shell_tool {
+                return String::new();
+            }
         }
-        // Fallback: check stringified tool_input for inline scripts
+        // Fallback for shell tools with unconventional input keys
         if let Some(ti) = val.get("tool_input").or_else(|| val.get("input")) {
             return ti.to_string();
         }

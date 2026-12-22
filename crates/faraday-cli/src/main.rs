@@ -372,6 +372,11 @@ fn load_policy(profile: Option<&Path>, workspace: Option<&Path>) -> Result<Polic
     if let Some(ws) = workspace {
         let candidate = ws.join("faraday.yaml");
         if candidate.is_file() {
+            // If an interrupted run left a 0-byte empty RO stub file, treat as default policy
+            // instead of bricking the next run; any non-empty malformed YAML still fails closed.
+            if fs::metadata(&candidate).map(|m| m.len() == 0).unwrap_or(false) {
+                return Ok(Policy::default());
+            }
             return Policy::load_from_path(&candidate);
         }
     }
@@ -452,15 +457,19 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             rand::thread_rng().fill_bytes(&mut hmac_key);
             let hmac_hex = hex::encode(&hmac_key);
 
-            // Auto-populate PhantomVault from host API keys so sandboxed agents only hold
-            // opaque placeholders and can never exfiltrate real credentials!
+            // Auto-populate PhantomVault from host API keys with per-session unguessable
+            // placeholders so sandboxed agents (and local processes) never learn real keys!
             let mut vault = PhantomVault::new();
             let mut phantom_env: Vec<(String, String)> = Vec::new();
+            let mut nonce = [0u8; 4];
+            rand::thread_rng().fill_bytes(&mut nonce);
+            let nonce_hex = hex::encode(nonce);
             if let Some(p) = active_preset {
                 for spec in p.phantom_env_specs() {
                     if let Ok(real_val) = std::env::var(spec.env_var) {
                         if !real_val.trim().is_empty() {
-                            let placeholder = format!("FARADAY_PHANTOM_{}", spec.env_var);
+                            let placeholder =
+                                format!("FARADAY_PHANTOM_{}_{}", spec.env_var, nonce_hex);
                             vault.insert_for_host(&placeholder, &real_val, spec.host);
                             phantom_env.push((spec.env_var.to_string(), placeholder));
                         }
@@ -561,13 +570,16 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay);
+                    let _ = (&sock_path, &hmac_hex);
                     faraday_sandbox::macos::run_seatbelt(
                         &policy,
                         &ws,
                         &cmd,
                         allow_test_edits,
                         macos_proxy_port,
+                        ca_opt.as_deref(),
+                        &phantom_env,
+                        sandbox_home_overlay.as_deref(),
                     )?
                 }
                 #[cfg(target_os = "windows")]
@@ -1082,13 +1094,13 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
         let apparmor_restricts = fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
-        if bwrap.is_err() || ll.is_err() {
+        if bwrap.is_err() || ll.is_err() || apparmor_restricts {
             ready = false;
         }
         checks.push(serde_json::json!({
             "check": "bubblewrap (bwrap)",
             "ok": bwrap.is_ok(),
-            "detail": bwrap.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string()),
+            "detail": bwrap.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("{e} (install: sudo apt install bubblewrap)")),
         }));
         checks.push(serde_json::json!({
             "check": "Linux Landlock LSM",
@@ -1099,9 +1111,10 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
             "check": "Environment",
             "ok": !apparmor_restricts,
             "detail": format!(
-                "{} | apparmor_restrict_unprivileged_userns={}",
+                "{} | apparmor_restrict_unprivileged_userns={}{}",
                 if is_wsl { "WSL2 Linux" } else { "Native Linux" },
-                apparmor_restricts
+                apparmor_restricts,
+                if apparmor_restricts { " (fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)" } else { "" }
             ),
         }));
     }

@@ -123,21 +123,36 @@ impl AgentPreset {
     /// LLM API hosts required by this coding agent (POST/GET/HEAD allowed).
     pub fn llm_hosts(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["api.anthropic.com", "claude.ai"],
-            Self::Codex => &["api.openai.com", "chatgpt.com"],
+            Self::Claude => &[
+                "api.anthropic.com",
+                "claude.ai",
+                "console.anthropic.com",
+                "platform.claude.com",
+            ],
+            Self::Codex => &["api.openai.com", "chatgpt.com", "auth.openai.com"],
             Self::Gemini | Self::Agy => &[
                 "generativelanguage.googleapis.com",
                 "cloudcode-pa.googleapis.com",
                 "oauth2.googleapis.com",
+                "accounts.google.com",
             ],
-            Self::Cursor => &["api2.cursor.sh", "api.anthropic.com", "api.openai.com"],
-            Self::Copilot => &["api.githubcopilot.com", "api.github.com"],
+            Self::Cursor => &[
+                "api2.cursor.sh",
+                "api.anthropic.com",
+                "api.openai.com",
+                "console.anthropic.com",
+                "auth.openai.com",
+            ],
+            Self::Copilot => &["api.githubcopilot.com", "api.github.com", "github.com"],
             Self::OpenCode | Self::Omp => &[
                 "api.anthropic.com",
                 "api.openai.com",
                 "generativelanguage.googleapis.com",
                 "openrouter.ai",
                 "api.githubcopilot.com",
+                "console.anthropic.com",
+                "auth.openai.com",
+                "accounts.google.com",
             ],
             Self::Generic => &[
                 "api.anthropic.com",
@@ -244,7 +259,10 @@ fn default_read_only_subpaths() -> Vec<String> {
         ".git/hooks",
         ".husky",
         ".cargo/config.toml",
+        ".cargo/config",
         ".pre-commit-config.yaml",
+        "lefthook.yml",
+        ".lefthook.yml",
         ".devcontainer",
         ".github/workflows",
         ".envrc",
@@ -525,15 +543,32 @@ impl Policy {
                 self.network.dlp_redact_hosts.push((*llm_host).to_string());
             }
         }
-        // Standard read-only package registries & git fetch hosts so builds/installs work
+        // Standard git smart-HTTP fetch (`POST .../git-upload-pack`) + read-only registries
+        if !self
+            .network
+            .rules
+            .iter()
+            .any(|r| r.host.eq_ignore_ascii_case("github.com"))
+        {
+            self.network.rules.push(NetworkRule {
+                host: "github.com".to_string(),
+                tools: vec!["*".to_string()],
+                methods: vec!["GET".to_string(), "HEAD".to_string()],
+                // Allows `git clone`/`fetch`/`pull` smart-HTTP without opening arbitrary POST writes!
+                write_paths_allow: vec!["/git-upload-pack".to_string()],
+            });
+        }
         for ro_host in [
-            "github.com",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
             "registry.npmjs.org",
+            "registry.yarnpkg.com",
             "crates.io",
             "static.crates.io",
             "index.crates.io",
             "pypi.org",
             "files.pythonhosted.org",
+            "proxy.golang.org",
         ] {
             if !self
                 .network
@@ -742,8 +777,13 @@ pub fn tool_matches_rule(peer_tool_lc: &str, rule_tool: &str) -> bool {
 }
 
 /// Require exact equality OR `/` segment boundary so `/pulls-admin` does NOT match `/pulls`.
+/// Special-case git smart-HTTP suffix `/git-upload-pack` so `POST /<org>/<repo>.git/git-upload-pack`
+/// works for read-only `git clone`/`fetch`/`pull` without allowing arbitrary POST writes.
 pub fn path_matches_prefix(norm_path: &str, prefix: &str) -> bool {
     let p = prefix.trim_end_matches('/');
+    if p == "/git-upload-pack" {
+        return norm_path.ends_with("/git-upload-pack");
+    }
     if p.is_empty() || p == "/" {
         return norm_path.starts_with('/');
     }

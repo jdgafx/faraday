@@ -587,30 +587,40 @@ pub fn run_linux_sandbox_with_home(
         cmd.arg("--bind").arg(gd).arg(gd);
         if let Some(c) = cd {
             cmd.arg("--bind").arg(c).arg(c);
-            for protected in [c.join("config"), c.join("hooks")] {
+            for protected in [c.join("config"), c.join("config.worktree"), c.join("hooks")] {
                 if protected.exists() {
                     cmd.arg("--ro-bind").arg(&protected).arg(&protected);
                 }
             }
         }
-        let gd_cfg = gd.join("config");
-        if gd_cfg.exists() {
-            cmd.arg("--ro-bind").arg(&gd_cfg).arg(&gd_cfg);
+        for protected in [gd.join("config"), gd.join("config.worktree"), gd.join("hooks")] {
+            if protected.exists() {
+                cmd.arg("--ro-bind").arg(&protected).arg(&protected);
+            }
         }
     }
 
     // Mount workspace R/W AFTER HOME/tmp tmpfs so workspaces inside $HOME or /tmp work.
     cmd.arg("--bind").arg(workspace_root).arg(workspace_root);
 
-    // Lock existing git submodule & worktree configs inside `.git/` read-only.
-    for sub_parent in [".git/modules", ".git/worktrees"] {
-        let dir = workspace_root.join(sub_parent);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let cfg = e.path().join("config");
-                if cfg.is_file() {
-                    cmd.arg("--ro-bind").arg(&cfg).arg(&cfg);
-                }
+    // Recursively lock git submodule & worktree configs AND hooks (`.git/modules/**/config`,
+    // `.git/modules/**/hooks`, `.git/worktrees/*/config`, `config.worktree`) read-only.
+    let mut git_sub_queue: Vec<PathBuf> = vec![
+        workspace_root.join(".git/modules"),
+        workspace_root.join(".git/worktrees"),
+    ];
+    while let Some(dir) = git_sub_queue.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            let name_s = name.to_string_lossy();
+            if matches!(name_s.as_ref(), "config" | "config.worktree" | "hooks") {
+                cmd.arg("--ro-bind").arg(&p).arg(&p);
+            } else if p.is_dir() && !matches!(name_s.as_ref(), "objects" | "logs" | "refs") {
+                git_sub_queue.push(p);
             }
         }
     }

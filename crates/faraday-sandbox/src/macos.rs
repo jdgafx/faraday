@@ -30,6 +30,26 @@ pub fn generate_seatbelt_profile(
     allow_test_edits: bool,
     proxy_port: Option<u16>,
 ) -> String {
+    generate_seatbelt_profile_with_overlay(
+        policy,
+        workspace_root,
+        home_dir,
+        None,
+        None,
+        allow_test_edits,
+        proxy_port,
+    )
+}
+
+pub fn generate_seatbelt_profile_with_overlay(
+    policy: &Policy,
+    workspace_root: &Path,
+    home_dir: &Path,
+    sandbox_home_overlay: Option<&Path>,
+    ca_cert_path: Option<&Path>,
+    allow_test_edits: bool,
+    proxy_port: Option<u16>,
+) -> String {
     let ws = sbpl_escape(&workspace_root.display().to_string());
     let mut lines: Vec<String> = vec![
         "(version 1)".to_string(),
@@ -70,6 +90,45 @@ pub fn generate_seatbelt_profile(
         "(allow file-read* file-write* (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))".to_string(),
         "".to_string(),
     ];
+
+    // Allow read-only access to standard user toolchain dirs (never host secrets!) + CA cert
+    let mut ro_home_dirs = Vec::new();
+    for rel in [
+        ".local/bin",
+        ".cargo/bin",
+        ".rustup",
+        ".nvm",
+        ".pyenv",
+        ".bun",
+        ".volta",
+        ".npm-global",
+        "go/bin",
+    ] {
+        ro_home_dirs.push(sbpl_escape(&home_dir.join(rel).display().to_string()));
+    }
+    lines.push(";; Read-only user toolchains & non-secret .gitconfig".to_string());
+    lines.push("(allow file-read*".to_string());
+    for d in &ro_home_dirs {
+        lines.push(format!("    (subpath \"{d}\")"));
+    }
+    lines.push(format!(
+        "    (literal \"{}\")",
+        sbpl_escape(&home_dir.join(".gitconfig").display().to_string())
+    ));
+    if let Some(ca) = ca_cert_path {
+        lines.push(format!(
+            "    (literal \"{}\")",
+            sbpl_escape(&ca.display().to_string())
+        ));
+    }
+    lines.push(")".to_string());
+    if let Some(overlay) = sandbox_home_overlay {
+        let ov = sbpl_escape(&overlay.display().to_string());
+        lines.push(format!(
+            "(allow file-read* file-write* (subpath \"{ov}\"))"
+        ));
+    }
+    lines.push(String::new());
 
     match proxy_port {
         Some(port) => {
@@ -184,12 +243,16 @@ pub fn find_sandbox_exec() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 pub fn run_seatbelt(
     policy: &Policy,
     workspace_root: &Path,
     command: &[String],
     allow_test_edits: bool,
     proxy_port: Option<u16>,
+    ssl_cert_file: Option<&Path>,
+    extra_env: &[(String, String)],
+    sandbox_home_overlay: Option<&Path>,
 ) -> Result<i32> {
     use std::process::Command;
 
@@ -200,7 +263,23 @@ pub fn run_seatbelt(
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| FaradayError::fail_closed("HOME not set"))?;
-    let profile = generate_seatbelt_profile(policy, workspace_root, &home, allow_test_edits, proxy_port);
+    if let Some(overlay) = sandbox_home_overlay {
+        std::fs::create_dir_all(overlay).map_err(|e| {
+            FaradayError::fail_closed(format!(
+                "failed to create macOS sandbox home overlay '{}': {e}",
+                overlay.display()
+            ))
+        })?;
+    }
+    let profile = generate_seatbelt_profile_with_overlay(
+        policy,
+        workspace_root,
+        &home,
+        sandbox_home_overlay,
+        ssl_cert_file,
+        allow_test_edits,
+        proxy_port,
+    );
 
     let mut cmd = Command::new(sandbox_exec);
     cmd.arg("-p").arg(profile).arg("--").args(command);
@@ -213,15 +292,41 @@ pub fn run_seatbelt(
             cmd.env(key, val);
         }
     }
+    if let Some(overlay) = sandbox_home_overlay {
+        cmd.env("HOME", overlay);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     if let Some(port) = proxy_port {
         let proxy_url = format!("http://127.0.0.1:{port}");
-        cmd.env("HTTP_PROXY", &proxy_url);
-        cmd.env("HTTPS_PROXY", &proxy_url);
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(k, &proxy_url);
+        }
         cmd.env("NO_PROXY", "localhost,127.0.0.1");
-        cmd.env("http_proxy", &proxy_url);
-        cmd.env("https_proxy", &proxy_url);
         cmd.env("no_proxy", "localhost,127.0.0.1");
     }
+    if let Some(ca) = ssl_cert_file {
+        for k in [
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "REQUESTS_CA_BUNDLE",
+            "CARGO_HTTP_CAINFO",
+            "GIT_SSL_CAINFO",
+            "PIP_CERT",
+        ] {
+            cmd.env(k, ca);
+        }
+    }
+    cmd.env("CLAUDE_CODE_DISABLE_SANDBOX", "1");
+    cmd.env("AGY_DISABLE_TERMINAL_SANDBOX", "1");
 
     let status = cmd
         .status()

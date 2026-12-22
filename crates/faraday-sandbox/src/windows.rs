@@ -69,6 +69,8 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 
 /// Auto-select the strongest available Windows isolation backend, failing closed (exit 103)
 /// if none are present (native Windows Job Objects/LPAC lack unprivileged mount namespaces).
+/// Prefers headless CLI-capable backends (`Wsl2`, `OpenShellMxc`, `DockerSbx >= v0.55.0`)
+/// before `HyperVWindowsSandbox`.
 pub fn select_windows_backend(probe: &BackendProbe) -> Result<WindowsBackend> {
     if probe.wsl2_available {
         return Ok(WindowsBackend::Wsl2);
@@ -76,15 +78,15 @@ pub fn select_windows_backend(probe: &BackendProbe) -> Result<WindowsBackend> {
     if probe.openshell_available && probe.win11_build.unwrap_or(0) >= 26100 {
         return Ok(WindowsBackend::OpenShellMxc);
     }
-    if probe.hyperv_or_sandbox_available {
-        return Ok(WindowsBackend::HyperVWindowsSandbox);
-    }
     if let Some(ref sbx_ver) = probe.docker_sbx_version {
         check_sbx_version(sbx_ver)?;
         return Ok(WindowsBackend::DockerSbx);
     }
+    if probe.hyperv_or_sandbox_available {
+        return Ok(WindowsBackend::HyperVWindowsSandbox);
+    }
     Err(FaradayError::fail_closed(
-        "no strong Windows isolation backend available (checked WSL2, CNCF OpenShell MXC Win11 24H2 build 26100+, Hyper-V/Windows Sandbox, Docker sbx >= v0.55.0). Refusing to run unsandboxed.",
+        "no strong Windows isolation backend available (checked WSL2, CNCF OpenShell MXC Win11 24H2 build 26100+, Docker sbx >= v0.55.0, Hyper-V/Windows Sandbox). Refusing to run unsandboxed.",
     ))
 }
 

@@ -582,9 +582,19 @@ for line in sys.stdin:
     // Check 8: Fail-Closed Resilience (broken helper, sbx 0.54.0, non-TTY override)
     // -------------------------------------------------------------------------
     checks.push(run_check(8, "Fail-Closed Resilience", || {
-        // 8a. Missing bwrap helper MUST exit 103
+        // 8a. Missing bwrap helper MUST exit 103 (run in isolated temp workspace with --no-snapshot!)
+        let ws_8a = tempfile::tempdir().map_err(|e| e.to_string())?;
         let out_bwrap = Command::new(faraday_bin)
-            .args(["run", "--home", &home.path().display().to_string(), "--", "true"])
+            .args([
+                "run",
+                "--no-snapshot",
+                "--workspace",
+                &ws_8a.path().display().to_string(),
+                "--home",
+                &home.path().display().to_string(),
+                "--",
+                "true",
+            ])
             .env("FARADAY_BWRAP_BIN", "/nonexistent/faraday-missing-bwrap")
             .output()
             .map_err(|e| e.to_string())?;
