@@ -64,6 +64,7 @@ Running real cloud builds caught 4 concrete defects that static review missed â€
 2. **Ubuntu 24.04 AppArmor `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`:** Caught live by `release.yml`'s post-release `install.sh` smoke test on clean `ubuntu-latest`. Fixed in `install.sh` with a scoped `/etc/apparmor.d/local/bwrap` / `/etc/apparmor.d/faraday-bwrap` profile (and hardened in `v0.1.2` to NEVER weaken host-wide `kernel.apparmor_restrict_unprivileged_userns` sysctl automatically) plus a live `bwrap --unshare-pid --unshare-net` probe in `faraday doctor`.
 3. **Windows `cargo test` cross-OS guards:** Caught live on `windows-latest` (`OpenOptions` in `approve.rs` test, `serve_uds`/`UnixStream` in `proxy.rs` test, and Unix `/` path expectations in `macos.rs` Seatbelt test). Fixed with `#[cfg(unix)]` guards; Windows CI & release binary passed (`x86_64-pc-windows-msvc`).
 4. **`install.sh` hygiene:** Fixed `shellcheck` warnings (`SC2034`, `SC2016`) and skipped `~/.bashrc` modification when `--dir` targets `/tmp/*`.
+5. **macOS 15 Apple Silicon Seatbelt (`sandbox-exec: unsupported syntax: kleene star`):** Caught live by `macos-15` CI running real `faraday run --preset strict` against `/bin/cat .env`. Fixed in `crates/faraday-sandbox/src/macos.rs` by replacing `(.*/)?` / `.*` inside SBPL `(regex #"...")` rules with explicit `(literal ...)` + `.+` clauses (zero Kleene `*` inside SBPL regexes, enforced by unit test).
 
 ---
 

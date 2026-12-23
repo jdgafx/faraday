@@ -171,10 +171,16 @@ pub fn generate_seatbelt_profile_with_overlay(
             ));
         }
     }
-    // Also lock git submodule & worktree configs inside the repo
+    // Also lock git submodule & worktree configs and hooks inside the repo.
+    // Note: Apple macOS 15 Seatbelt (`libsandbox`) rejects Kleene `*` inside optional groups
+    // like `(.*/)?` ("unsupported syntax: kleene star"), so we emit explicit root + `.+` rules
+    // with zero `*` quantifiers inside any `(regex #"...")` clause.
     let esc_ws_re = regex_escape_sbpl(&workspace_root.display().to_string());
     lines.push(format!(
-        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.*/config$\"))"
+        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.+/config$\"))"
+    ));
+    lines.push(format!(
+        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.+/hooks(/.+)?$\"))"
     ));
 
     for pattern in &policy.workspace.deny_read_write {
@@ -185,25 +191,27 @@ pub fn generate_seatbelt_profile_with_overlay(
                 "(deny file-read* file-write* (literal \"{esc}\") (subpath \"{esc}\"))"
             ));
         } else if pattern == ".env" {
-            // Mask root AND nested monorepo `.env` files
+            // Mask root AND nested monorepo `.env` files (no Kleene `*` in SBPL regex)
+            let root_env = sbpl_escape(&workspace_root.join(".env").display().to_string());
             lines.push(format!(
-                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?\\.env$\"))"
+                "(deny file-read* file-write* (literal \"{root_env}\") (regex #\"^{esc_ws_re}/.+/\\.env$\"))"
             ));
         } else if let Some(prefix) = pattern.strip_suffix(".*") {
             let esc_p = regex_escape_sbpl(prefix);
             lines.push(format!(
-                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?{esc_p}\\..*$\"))"
+                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/{esc_p}\\..+$\") (regex #\"^{esc_ws_re}/.+/{esc_p}\\..+$\"))"
             ));
             // Allow non-secret schema templates (.env.example / .env.sample / .env.template)
             if prefix == ".env" {
                 lines.push(format!(
-                    "(allow file-read* (regex #\"^{esc_ws_re}/(.*/)?\\.env\\.(example|sample|template|dist|defaults)$\"))"
+                    "(allow file-read* (regex #\"^{esc_ws_re}/\\.env\\.(example|sample|template|dist|defaults)$\") (regex #\"^{esc_ws_re}/.+/\\.env\\.(example|sample|template|dist|defaults)$\"))"
                 ));
             }
         } else if let Some(suffix) = pattern.strip_prefix('*') {
             let esc_s = regex_escape_sbpl(suffix);
+            let root_exact = sbpl_escape(&workspace_root.join(suffix).display().to_string());
             lines.push(format!(
-                "(deny file-read* file-write* (regex #\"^{esc_ws_re}/(.*/)?[^/]*{esc_s}$\"))"
+                "(deny file-read* file-write* (literal \"{root_exact}\") (regex #\"^{esc_ws_re}/[^/]+{esc_s}$\") (regex #\"^{esc_ws_re}/.+/[^/]+{esc_s}$\"))"
             ));
         } else {
             let esc = sbpl_escape(&workspace_root.join(pattern).display().to_string());
@@ -363,16 +371,25 @@ mod tests {
             "(deny file-write* (literal \"/work/repo/.git/hooks\") (subpath \"/work/repo/.git/hooks\"))",
             "(deny file-write* (literal \"/work/repo/.envrc\"))",
             "(deny file-write* (literal \"/work/repo/.claude\") (subpath \"/work/repo/.claude\"))",
-            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?\\.env$\"))",
-            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?\\.env\\..*$\"))",
-            "(allow file-read* (regex #\"^/work/repo/(.*/)?\\.env\\.(example|sample|template|dist|defaults)$\"))",
-            "(deny file-read* file-write* (regex #\"^/work/repo/(.*/)?[^/]*\\.local\\.json$\"))",
+            "(deny file-read* file-write* (literal \"/work/repo/.env\") (regex #\"^/work/repo/.+/\\.env$\"))",
+            "(deny file-read* file-write* (regex #\"^/work/repo/\\.env\\..+$\") (regex #\"^/work/repo/.+/\\.env\\..+$\"))",
+            "(allow file-read* (regex #\"^/work/repo/\\.env\\.(example|sample|template|dist|defaults)$\") (regex #\"^/work/repo/.+/\\.env\\.(example|sample|template|dist|defaults)$\"))",
+            "(deny file-read* file-write* (literal \"/work/repo/.local.json\") (regex #\"^/work/repo/[^/]+\\.local\\.json$\") (regex #\"^/work/repo/.+/[^/]+\\.local\\.json$\"))",
             "(deny file-read* file-write* (literal \"/Users/dev/.ssh\") (subpath \"/Users/dev/.ssh\"))",
         ] {
             let pos = profile
                 .find(required_deny)
                 .unwrap_or_else(|| panic!("missing rule: {required_deny}\nProfile:\n{profile}"));
             assert!(pos > allow_pos, "rule must appear AFTER workspace allow: {required_deny}");
+        }
+        // Ensure zero Kleene `*` quantifiers inside any SBPL `(regex #"...")` clause (macOS 15 libsandbox rejects them).
+        for line in profile.lines() {
+            if let Some((_, after)) = line.split_once("(regex #\"") {
+                assert!(
+                    !after.contains('*'),
+                    "SBPL regex must not contain Kleene star `*`: {line}"
+                );
+            }
         }
     }
 }
