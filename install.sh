@@ -229,6 +229,13 @@ resolve_version() {
   fi
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   tag="$(curl -fsSL "$api_url" 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ -n "$tag" ]; then
+    case "$tag" in
+      *[!A-Za-z0-9._-]*)
+        die "Invalid release tag '$tag' returned by GitHub API"
+        ;;
+    esac
+  fi
   echo "$tag"
 }
 

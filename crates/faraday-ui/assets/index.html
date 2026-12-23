@@ -1168,8 +1168,17 @@
   }));
 
   $('btn-verify-receipts').addEventListener('click', async () => {
-    const res = await fetch('/api/verify-receipts', { method: 'POST' });
+    const res = await fetch('/api/verify-receipts', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
     const rep = await res.json();
+    if (!res.ok) {
+      $('verify-result').innerHTML = `<div class="err-banner" style="margin-bottom:12px;">${esc(rep.error || ('HTTP ' + res.status))}</div>`;
+      return;
+    }
     const cls = rep.invalid_receipts === 0 && rep.total_receipts > 0 ? 'ok-banner' : (rep.total_receipts === 0 ? 'warn-banner' : 'err-banner');
     $('verify-result').innerHTML = `<div class="${cls}" style="margin-bottom:12px;">Offline Ed25519 Verification: <strong>${rep.valid_receipts}/${rep.total_receipts} valid</strong> · ${rep.invalid_receipts} invalid${rep.errors?.length ? ' — ' + esc(rep.errors.join('; ')) : ''}</div>`;
   });
@@ -1255,7 +1264,12 @@
   });
 
   $('btn-init-tls').addEventListener('click', async () => {
-    const res = await fetch('/api/setup/tls-init', { method: 'POST' });
+    const res = await fetch('/api/setup/tls-init', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
     const data = await res.json();
     if (data.ok) {
       $('setup-banner').innerHTML = `<div class="ok-banner" style="margin-bottom:12px;">Initialized local Root CA at <span class="mono">${esc(data.ca_cert_pem)}</span>. HTTPS Body DLP is now active.</div>`;
@@ -1318,7 +1332,12 @@
     $('st-badge').textContent = 'RUNNING...';
     $('selftest-wrap').innerHTML = `<div class="empty-state">Executing 12 live red-team simulations inside ephemeral TempDirs...</div>`;
     try {
-      const res = await fetch('/api/selftest', { method: 'POST' });
+      const res = await fetch('/api/selftest', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
       const rep = await res.json();
       if (!res.ok) throw new Error(rep.error || `HTTP ${res.status}`);
       renderSelftest(rep);

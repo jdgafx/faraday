@@ -15,13 +15,14 @@ use faraday_wire::{init_local_ca, tls_inspection_status};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, REFERRER_POLICY,
+    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -54,9 +55,76 @@ pub struct UiState {
     pub cfg: UiConfig,
     pub live_policy: Arc<Mutex<(Policy, String)>>,
     pub port: u16,
+    pub session_token: String,
     pub selftest_fn: UiSelftestFn,
     pub selftest_running: Arc<Mutex<bool>>,
     pub last_selftest: Arc<Mutex<Option<SelftestReport>>>,
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn extract_cookie_token(req: &Request<Incoming>) -> Option<String> {
+    for hdr in req.headers().get_all(COOKIE) {
+        let Ok(s) = hdr.to_str() else { continue };
+        for part in s.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("faraday_ui_token=") {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_valid_session_token(req: &Request<Incoming>, expected: &str) -> bool {
+    if let Some(hdr) = req.headers().get("x-faraday-token") {
+        if let Ok(val) = hdr.to_str() {
+            if ct_eq(val.trim().as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    if let Some(cookie_val) = extract_cookie_token(req) {
+        if ct_eq(cookie_val.as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_json_content_type(req: &Request<Incoming>) -> bool {
+    req.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let media = s.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false)
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    for pair in query?.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            return Some(val);
+        }
+    }
+    None
 }
 
 type RespBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
@@ -111,12 +179,13 @@ fn is_allowed_origin(origin_hdr: &str, port: u16) -> bool {
     o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")
 }
 
-/// Bind strictly to loopback `127.0.0.1:<port>` (fail-closed if non-loopback requested).
+/// Bind strictly to loopback `127.0.0.1:<port>` (fail-closed if non-loopback requested)
+/// and generate a per-session 256-bit CSPRNG token protecting all POST/mutating routes.
 pub async fn start_ui_server(
     bind_addr: SocketAddr,
     cfg: UiConfig,
     selftest_fn: UiSelftestFn,
-) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+) -> Result<(SocketAddr, String, tokio::task::JoinHandle<()>)> {
     if !matches!(bind_addr.ip(), IpAddr::V4(v4) if v4.is_loopback()) {
         return Err(FaradayError::fail_closed(format!(
             "faraday ui refuses non-loopback bind address '{bind_addr}' (security invariant: bind 127.0.0.1 only)"
@@ -130,11 +199,13 @@ pub async fn start_ui_server(
         .local_addr()
         .map_err(|e| FaradayError::fail_closed(format!("failed to get UI local_addr: {e}")))?;
 
+    let session_token = generate_session_token();
     let live_policy = Arc::new(Mutex::new((cfg.policy.clone(), cfg.policy_yaml.clone())));
     let state = Arc::new(UiState {
         cfg,
         live_policy,
         port: local_addr.port(),
+        session_token: session_token.clone(),
         selftest_fn,
         selftest_running: Arc::new(Mutex::new(false)),
         last_selftest: Arc::new(Mutex::new(None)),
@@ -157,7 +228,7 @@ pub async fn start_ui_server(
         }
     });
 
-    Ok((local_addr, handle))
+    Ok((local_addr, session_token, handle))
 }
 
 async fn read_body_limited(req: Request<Incoming>, limit: usize) -> std::result::Result<Vec<u8>, String> {
@@ -186,7 +257,10 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
         );
     }
 
-    // 2. CSRF defense: require valid loopback Origin header on all POST requests.
+    // 2. CSRF & localhost confused-deputy defense on ALL POST requests:
+    //    - Require exact single loopback Origin (rejects missing & `Origin: null`)
+    //    - Require `Content-Type: application/json` (defeats blind `<form enctype="text/plain">` CSRF)
+    //    - Require per-session 256-bit token via `X-Faraday-Token` or `HttpOnly; SameSite=Strict` cookie
     if req.method() == Method::POST {
         let origin_headers: Vec<_> = req.headers().get_all(ORIGIN).iter().collect();
         if origin_headers.len() != 1 {
@@ -202,13 +276,48 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
                 json!({ "error": "CSRF blocked: cross-origin POST rejected" }),
             );
         }
+        if !is_json_content_type(&req) {
+            return json_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                json!({ "error": "CSRF blocked: POST requests require Content-Type: application/json" }),
+            );
+        }
+        if !has_valid_session_token(&req, &state.session_token) {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": "unauthorized: open the tokenized http://127.0.0.1:<port>/?token=... URL printed by 'faraday ui' (or supply X-Faraday-Token)" }),
+            );
+        }
     }
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
 
     match (method, path.as_str()) {
-        (Method::GET, "/") | (Method::GET, "/index.html") => html_response(INDEX_HTML),
+        (Method::GET, "/") | (Method::GET, "/index.html") => {
+            if let Some(tok) = query_token(query.as_deref()) {
+                if ct_eq(tok.as_bytes(), state.session_token.as_bytes()) {
+                    let cookie = format!(
+                        "faraday_ui_token={}; HttpOnly; SameSite=Strict; Path=/",
+                        state.session_token
+                    );
+                    let resp = Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(LOCATION, "/")
+                        .header(SET_COOKIE, cookie)
+                        .header("cache-control", "no-store")
+                        .body(full_body(Bytes::new()))
+                        .unwrap();
+                    return with_security_headers(resp);
+                }
+                return json_response(
+                    StatusCode::FORBIDDEN,
+                    json!({ "error": "invalid session token" }),
+                );
+            }
+            html_response(INDEX_HTML)
+        }
         (Method::GET, "/api/overview") => {
             let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
             let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
@@ -885,9 +994,11 @@ mod tests {
             .is_err());
 
         // 2. Start on 127.0.0.1:0
-        let (addr, handle) = start_ui_server("127.0.0.1:0".parse().unwrap(), cfg, dummy_selftest())
-            .await
-            .unwrap();
+        let (addr, token, handle) =
+            start_ui_server("127.0.0.1:0".parse().unwrap(), cfg, dummy_selftest())
+                .await
+                .unwrap();
+        assert_eq!(token.len(), 64, "expected 256-bit hex session token");
         let host = format!("127.0.0.1:{}", addr.port());
 
         // 3. Index serves HTML + CSP + X-Frame-Options: DENY
@@ -912,11 +1023,45 @@ mod tests {
         .await;
         assert!(csrf.starts_with("HTTP/1.1 403"), "got {csrf}");
 
-        // 6. Legitimate hook test blocks git reset --hard and returns adapter JSON
-        let ok_hook = http_raw(
+        // 5b. Localhost confused-deputy: spoofed Host+Origin WITHOUT session token rejected (401)
+        let no_tok = http_raw(
             addr,
             &format!(
                 "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(no_tok.starts_with("HTTP/1.1 401"), "got {no_tok}");
+
+        // 5c. Blind <form enctype="text/plain"> CSRF rejected (415) even with token
+        let bad_ct = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(bad_ct.starts_with("HTTP/1.1 415"), "got {bad_ct}");
+
+        // 5d. Token URL exchange issues HttpOnly; SameSite=Strict cookie & 302 redirects to /
+        let tok_login = http_raw(
+            addr,
+            &format!("GET /?token={token} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(tok_login.starts_with("HTTP/1.1 302"), "got {tok_login}");
+        assert!(
+            tok_login.to_ascii_lowercase().contains("httponly; samesite=strict"),
+            "missing hardened Set-Cookie: {tok_login}"
+        );
+
+        // 6. Legitimate hook test (with HttpOnly cookie) blocks git reset --hard and returns adapter JSON
+        let ok_hook = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nCookie: faraday_ui_token={token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -930,12 +1075,12 @@ mod tests {
         assert!(mdm.contains("claude-code"));
         assert!(mdm.contains("agent-plugins-1.1.0"));
 
-        // 8. Policy validation API catches invalid schema (with valid Origin)
+        // 8. Policy validation API catches invalid schema (with valid Origin + token)
         let bad_yaml = r#"{"yaml":"version: 99\n"}"#;
         let pol = http_raw(
             addr,
             &format!(
-                "POST /api/policy/validate HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_yaml}",
+                "POST /api/policy/validate HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_yaml}",
                 bad_yaml.len()
             ),
         )
@@ -946,7 +1091,7 @@ mod tests {
         let no_orig = http_raw(
             addr,
             &format!(
-                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -962,22 +1107,32 @@ mod tests {
         assert!(st.starts_with("HTTP/1.1 200 OK"), "got {st}");
         assert!(st.contains("\"claude\"") && st.contains("\"agy\"") && st.contains("\"aider\""));
 
-        // 12. Setup apply requires Origin (CSRF) and writes faraday.yaml when authorized
+        // 12. Setup apply requires Origin + session token and writes faraday.yaml when authorized
         let apply_body = r#"{"presets":["claude","codex"],"lock_tests":true}"#;
         let apply_csrf = http_raw(
             addr,
             &format!(
-                "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
+                "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
                 apply_body.len()
             ),
         )
         .await;
         assert!(apply_csrf.starts_with("HTTP/1.1 403"), "got {apply_csrf}");
 
-        let apply_ok = http_raw(
+        let apply_no_tok = http_raw(
             addr,
             &format!(
                 "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
+                apply_body.len()
+            ),
+        )
+        .await;
+        assert!(apply_no_tok.starts_with("HTTP/1.1 401"), "got {apply_no_tok}");
+
+        let apply_ok = http_raw(
+            addr,
+            &format!(
+                "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
                 apply_body.len()
             ),
         )
@@ -986,23 +1141,23 @@ mod tests {
         assert!(apply_ok.contains("\"saved\":true"), "got {apply_ok}");
         assert!(ws.path().join("faraday.yaml").is_file());
 
-        // 13. Policy save rejects invalid schema (400) and saves valid YAML (200)
+        // 13. Policy save rejects invalid schema (400) when authenticated
         let bad_save = r#"{"yaml":"version: 99\n"}"#;
         let save_err = http_raw(
             addr,
             &format!(
-                "POST /api/policy/save HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_save}",
+                "POST /api/policy/save HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_save}",
                 bad_save.len()
             ),
         )
         .await;
         assert!(save_err.starts_with("HTTP/1.1 400"), "got {save_err}");
 
-        // 14. One-click TLS CA initialization succeeds
+        // 14. One-click TLS CA initialization succeeds with valid token + JSON Content-Type
         let tls_ok = http_raw(
             addr,
             &format!(
-                "POST /api/setup/tls-init HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "POST /api/setup/tls-init HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         )
         .await;

@@ -1166,8 +1166,11 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let bind_addr: SocketAddr = format!("127.0.0.1:{port}")
                 .parse()
                 .map_err(|e| FaradayError::fail_closed(format!("invalid UI port: {e}")))?;
-            let (bound, handle) = faraday_ui::start_ui_server(bind_addr, cfg, runner).await?;
-            println!("Faraday Console listening on http://{bound} (localhost-only, DNS-rebinding & CSRF protected)");
+            let (bound, token, handle) =
+                faraday_ui::start_ui_server(bind_addr, cfg, runner).await?;
+            println!(
+                "Faraday Console listening on http://{bound}/?token={token}\n  (localhost-only, 256-bit session token + DNS-rebinding & CSRF protected)"
+            );
             let _ = handle.await;
             Ok(0)
         }
