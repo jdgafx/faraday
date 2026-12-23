@@ -132,12 +132,11 @@ pub fn generate_seatbelt_profile_with_overlay(
 
     match proxy_port {
         Some(port) => {
-            lines.push(";; Network: proxy-only via localhost faraday-wire".to_string());
+            lines.push(";; Network: proxy-only via localhost TCP faraday-wire (default deny blocks all other IPs, IMDS 169.254.169.254, and UDP)".to_string());
             lines.push(format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+                "(allow network-outbound (remote tcp \"localhost:{port}\"))"
             ));
             lines.push("(deny network-outbound (remote udp \"*:*\"))".to_string());
-            lines.push("(deny network-outbound (remote ip \"169.254.169.254:*\"))".to_string());
         }
         None => {
             lines.push(";; Network: deny-all".to_string());
@@ -180,7 +179,7 @@ pub fn generate_seatbelt_profile_with_overlay(
         "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.+/config$\"))"
     ));
     lines.push(format!(
-        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.+/hooks(/.+)?$\"))"
+        "(deny file-write* (regex #\"^{esc_ws_re}/\\.git/(modules|worktrees)/.+/hooks(/|$)\"))"
     ));
 
     for pattern in &policy.workspace.deny_read_write {
@@ -359,8 +358,9 @@ mod tests {
         );
         assert!(profile.contains("(deny default)"));
         assert!(profile.contains("(deny lsopen)"));
-        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
-        assert!(profile.contains("(deny network-outbound (remote ip \"169.254.169.254:*\"))"));
+        assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:18080\"))"));
+        assert!(profile.contains("(deny network-outbound (remote udp \"*:*\"))"));
+        assert!(!profile.contains("169.254.169.254:*"), "SBPL rejects numeric IP literals in remote ip");
 
         let allow_pos = profile
             .find("(allow file-read* file-write* (subpath \"/work/repo\"))")
@@ -382,12 +382,13 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing rule: {required_deny}\nProfile:\n{profile}"));
             assert!(pos > allow_pos, "rule must appear AFTER workspace allow: {required_deny}");
         }
-        // Ensure zero Kleene `*` quantifiers inside any SBPL `(regex #"...")` clause (macOS 15 libsandbox rejects them).
+        // Ensure zero Kleene `*` or nested `+)?` quantifiers inside any SBPL `(regex #"...")` clause
+        // (macOS 15 libsandbox rejects them with `unsupported syntax: kleene star`).
         for line in profile.lines() {
             if let Some((_, after)) = line.split_once("(regex #\"") {
                 assert!(
-                    !after.contains('*'),
-                    "SBPL regex must not contain Kleene star `*`: {line}"
+                    !after.contains('*') && !after.contains("+)?") && !after.contains("*)?"),
+                    "SBPL regex must not contain Kleene star or nested quantifiers: {line}"
                 );
             }
         }
