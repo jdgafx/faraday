@@ -5,6 +5,8 @@ workspace:
     - "faraday.yaml"
     - ".git/config"
     - ".git/hooks"
+    - ".gitmodules"
+    - ".gitattributes"
     - ".husky"
     - ".cargo/config.toml"
     - ".pre-commit-config.yaml"
@@ -19,8 +21,16 @@ workspace:
     - ".omp"
     - ".agents"
     - ".cursor"
+    - ".opencode"
+    - "opencode.json"
+    - ".cline"
+    - ".clinerules"
+    - ".goose"
+    - ".aider.conf.yml"
     - ".mcp.json"
-    - "tests"
+    # Optional strict/CI lock (uncomment to make tests/ read-only during agent runs;
+    # `faraday verify-diff` still blocks test deletions/assertions even when writable):
+    # - "tests"
   deny_read_write:
     - "~/.ssh"
     - "~/.aws"

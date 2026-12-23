@@ -531,15 +531,21 @@ fn render_mdm(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
 
 fn render_selftest(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     let title = if app.selftest_running {
-        " 10-Point Live Red-Team Selftest (RUNNING...) "
-    } else if let Some(ref rep) = app.selftest_report {
+        " 12-Point Live Red-Team Selftest (RUNNING...) ".to_string()
+    } else if let Some(rep) = &app.selftest_report {
         if rep.failed == 0 {
-            " 10-Point Live Red-Team Selftest (10/10 PASS — press s to rerun) "
+            format!(
+                " 12-Point Live Red-Team Selftest ({}/{} PASS — press s to rerun) ",
+                rep.passed, rep.total
+            )
         } else {
-            " 10-Point Live Red-Team Selftest (FAILURES — press s to rerun) "
+            format!(
+                " 12-Point Live Red-Team Selftest ({}/{} PASS, {} FAIL — press s to rerun) ",
+                rep.passed, rep.total, rep.failed
+            )
         }
     } else {
-        " 10-Point Live Red-Team Selftest (press s to run live in TempDir) "
+        " 12-Point Live Red-Team Selftest (press s to run live in TempDir) ".to_string()
     };
 
     let rows: Vec<Row> = if app.selftest_running {
@@ -651,7 +657,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::from("  v                         Re-verify Ed25519 receipts offline"),
         Line::from("  [ / ] or h / l            Switch files inside MDM harness"),
         Line::from("  e                         Export 9-harness MDM to <home>/mdm-export"),
-        Line::from("  s                         Run live 10-point red-team selftest"),
+        Line::from("  s                         Run live 12-point red-team selftest"),
         Line::from("  r                         Force reload live telemetry logs"),
         Line::from("  ? / Esc                   Toggle / close help"),
         Line::from("  q / Ctrl-C                Quit cleanly"),

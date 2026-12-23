@@ -12,13 +12,20 @@ $ErrorActionPreference = "Stop"
 
 function Write-Log($Msg) { Write-Host "[faraday] $Msg" }
 
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Invalid -Repo '$Repo' (expected owner/repo)"
+}
+if ($Version -ne "latest" -and $Version -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Invalid -Version '$Version' (allowed: latest or [A-Za-z0-9._-]+)"
+}
+
 if ($Version -eq "latest") {
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "faraday-installer" }
     $Version = $release.tag_name
 }
 
-if (-not $Version) {
-    throw "Unable to resolve latest Faraday release tag from https://github.com/$Repo/releases"
+if (-not $Version -or $Version -notmatch '^[A-Za-z0-9._-]+$') {
+    throw "Unable to resolve valid Faraday release tag from https://github.com/$Repo/releases"
 }
 
 $target = "x86_64-pc-windows-msvc"

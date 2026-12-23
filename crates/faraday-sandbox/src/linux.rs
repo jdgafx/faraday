@@ -1500,6 +1500,13 @@ const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const CLONE_NEW_ANY_NS: u32 = 0x0002_0000
+    | 0x0200_0000
+    | 0x0400_0000
+    | 0x0800_0000
+    | 0x1000_0000
+    | 0x2000_0000
+    | 0x4000_0000;
 
 fn expected_audit_arch() -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -1622,9 +1629,13 @@ fn apply_seccomp_bpf() -> Result<()> {
         k: enosys_ret,
     });
 
-    // Block clone() with CLONE_NEWUSER (0x1000_0000) to prevent nested user namespaces.
+    // Block clone() with ANY Linux namespace creation flag so processes cannot bypass
+    // unshare()/clone3() via raw syscall(SYS_clone, CLONE_NEW* | SIGCHLD, ...):
+    //   CLONE_NEWNS (0x0002_0000) | CLONE_NEWCGROUP (0x0200_0000) | CLONE_NEWUTS (0x0400_0000)
+    // | CLONE_NEWIPC (0x0800_0000) | CLONE_NEWUSER (0x1000_0000) | CLONE_NEWPID (0x2000_0000)
+    // | CLONE_NEWNET (0x4000_0000) = 0x7E02_0000.
+    // On both x86_64 and aarch64, flags is arg0 (struct seccomp_data.args[0], offset 16).
     const BPF_JSET: u16 = 0x40;
-    const CLONE_NEWUSER: u32 = 0x1000_0000;
     filter.push(SockFilter {
         code: BPF_JMP | BPF_JEQ | BPF_K,
         jt: 0,
@@ -1641,7 +1652,7 @@ fn apply_seccomp_bpf() -> Result<()> {
         code: BPF_JMP | BPF_JSET | BPF_K,
         jt: 0,
         jf: 1,
-        k: CLONE_NEWUSER,
+        k: CLONE_NEW_ANY_NS,
     });
     filter.push(SockFilter {
         code: BPF_RET | BPF_K,
@@ -1720,4 +1731,22 @@ fn apply_seccomp_bpf() -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod seccomp_tests {
+    use super::*;
+
+    #[test]
+    fn clone_namespace_mask_covers_all_seven_linux_namespaces() {
+        let expected: u32 = (libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET) as u32;
+        assert_eq!(CLONE_NEW_ANY_NS, 0x7E02_0000);
+        assert_eq!(CLONE_NEW_ANY_NS, expected);
+    }
 }

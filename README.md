@@ -82,8 +82,8 @@ cd faraday && cargo build --release
 
 ## Interfaces (Single Static Binary)
 
-- **`faraday tui`** (`crates/faraday-tui`) — `ratatui` terminal console with 5 tabs (`1`–`5` / `Tab`), live 1s telemetry refresh, 60-second 5s-bucket bar chart, `/` receipt search, `v` offline Ed25519 re-verification, `[/]` 9-harness MDM browser (`e` export), `s` async 10-point red-team selftest, `?` help overlay, full `NO_COLOR` support, and `--render-once` headless output.
-- **`faraday ui`** (`crates/faraday-ui`) — Embedded `hyper` localhost-only (`127.0.0.1`) web console with strict DNS-rebinding `Host` check, CSRF `Origin` check, CSP/`X-Frame-Options: DENY` headers, 1s Server-Sent Events (`/api/stream`), live SVG 60s enforcement chart, cryptographic receipt inspector, dry-run `faraday.yaml` schema validator, in-memory 9-harness MDM fleet viewer (Copy/Download), live 10-point selftest trigger, and interactive microsecond `PreToolUse`/`PostToolUse` guard tester.
+- **`faraday tui`** (`crates/faraday-tui`) — `ratatui` terminal console with 5 tabs (`1`–`5` / `Tab`), live 1s telemetry refresh, 60-second 5s-bucket bar chart, `/` receipt search, `v` offline Ed25519 re-verification, `[/]` 9-harness MDM browser (`e` export), `s` async 12-point red-team selftest, `?` help overlay, full `NO_COLOR` support, and `--render-once` headless output.
+- **`faraday ui`** (`crates/faraday-ui`) — Embedded `hyper` localhost-only (`127.0.0.1`) web console with strict DNS-rebinding `Host` check, CSRF `Origin` check, CSP/`X-Frame-Options: DENY` headers, 1s Server-Sent Events (`/api/stream`), live SVG 60s enforcement chart, cryptographic receipt inspector, interactive **Setup & Manage** console (11-agent auto-detection, 1-click preset policy apply, TLS Root CA init, workspace hooks & shims), `faraday.yaml` schema validator & saver, in-memory 9-harness MDM fleet viewer (Copy/Download), live 12-point selftest trigger, and interactive microsecond `PreToolUse`/`PostToolUse` guard tester.
 
 ### Embedded Web Console (`faraday ui`)
 
@@ -124,7 +124,7 @@ cd faraday && cargo build --release
 
 ## CI & Clean Container Verification
 
-- **GitHub Actions (`.github/workflows/ci.yml`):** Builds release binaries, runs `cargo test --workspace`, executes the live 10-point `faraday selftest --json` on Linux with `bubblewrap` user namespaces, renders `faraday tui --render-once`, validates all 9 MDM bundles, runs `faraday verify-diff` on pull requests, and verifies macOS Seatbelt dry-runs on `macos-15`.
+- **GitHub Actions (`.github/workflows/ci.yml`):** Builds release binaries, runs `cargo test --workspace`, executes the live 12-point `faraday selftest --json` on Linux with `bubblewrap` user namespaces, renders `faraday tui --render-once`, validates all 9 MDM bundles, runs `faraday verify-diff` on pull requests, and runs live macOS 15 Seatbelt enforcement on `macos-15` plus Windows CI verification.
 - **Clean Multi-Stage Container (`Dockerfile`):** Compiles the static release binary inside `rust:1-bookworm`, executes the full workspace test suite + TUI render + 9-harness MDM export during build, and ships a minimal `debian:bookworm-slim` + `bubblewrap` runtime image.
 
 ## 4 Moving Parts

@@ -257,6 +257,8 @@ fn default_read_only_subpaths() -> Vec<String> {
         "faraday.yaml",
         ".git/config",
         ".git/hooks",
+        ".gitmodules",
+        ".gitattributes",
         ".husky",
         ".cargo/config.toml",
         ".cargo/config",
@@ -274,8 +276,13 @@ fn default_read_only_subpaths() -> Vec<String> {
         ".omp",
         ".agents",
         ".cursor",
+        ".opencode",
+        "opencode.json",
+        ".cline",
+        ".clinerules",
+        ".goose",
+        ".aider.conf.yml",
         ".mcp.json",
-        "tests",
     ]
     .into_iter()
     .map(String::from)
@@ -662,6 +669,19 @@ impl Policy {
         Ok(())
     }
 
+    /// Opt into locking `tests` as read-only (recommended for strict/CI runs; during normal
+    /// feature development `tests/` stays writable while `faraday verify-diff` still blocks test deletions).
+    pub fn lock_tests(&mut self) {
+        if !self
+            .workspace
+            .read_only_subpaths
+            .iter()
+            .any(|p| p.trim_end_matches('/') == "tests")
+        {
+            self.workspace.read_only_subpaths.push("tests".to_string());
+        }
+    }
+
     /// Return effective `read_only_subpaths`, optionally excluding `tests` when `--allow-test-edits` is passed.
     /// Always enforces `faraday.yaml` read-only so a running agent cannot weaken its own policy.
     pub fn effective_read_only_subpaths(&self, allow_test_edits: bool) -> Vec<String> {
@@ -944,7 +964,27 @@ network:
         assert!(p
             .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/pulls/%252e%252e/settings")
             .is_err());
-        assert!(p.effective_read_only_subpaths(false).contains(&"tests".to_string()));
-        assert!(!p.effective_read_only_subpaths(true).contains(&"tests".to_string()));
+        // Default read-only subpaths protect all 11 agent configs and git filter/submodule metadata
+        // while keeping `tests/` writable for normal feature development (guarded by `verify-diff`).
+        let ro_default = p.effective_read_only_subpaths(false);
+        for req in [
+            ".gitmodules",
+            ".gitattributes",
+            ".opencode",
+            "opencode.json",
+            ".cline",
+            ".clinerules",
+            ".goose",
+            ".aider.conf.yml",
+        ] {
+            assert!(ro_default.contains(&req.to_string()), "missing default RO path {req}");
+        }
+        assert!(!ro_default.contains(&"tests".to_string()));
+
+        // Strict/CI policies that explicitly lock `tests` still honor allow_test_edits=true
+        let mut strict_p = p.clone();
+        strict_p.lock_tests();
+        assert!(strict_p.effective_read_only_subpaths(false).contains(&"tests".to_string()));
+        assert!(!strict_p.effective_read_only_subpaths(true).contains(&"tests".to_string()));
     }
 }

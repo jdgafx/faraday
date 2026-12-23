@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Unified Faraday CLI and 10-point live red-team selftest suite."
+description = "Unified Faraday CLI and 12-point live red-team selftest suite."
 
 [[bin]]
 name = "faraday"

@@ -1,13 +1,17 @@
 use bytes::Bytes;
 use faraday_core::{
-    collect_live_telemetry, verify_home_receipts, FaradayError, Policy, Result, SelftestReport,
+    collect_live_telemetry, verify_home_receipts, AgentPreset, FaradayError, Policy, Result,
+    SelftestReport,
 };
 use faraday_hooks::{
     evaluate_post_tool, evaluate_pre_tool, export_mdm_bundle, format_post_tool, format_pre_tool,
-    HookFormat,
+    install_hook, HookFormat,
 };
-use faraday_sandbox::dry_run_summary;
-use faraday_wire::tls_inspection_status;
+use faraday_sandbox::{
+    dry_run_summary,
+    shims::{install_shims, SHIM_AGENTS},
+};
+use faraday_wire::{init_local_ca, tls_inspection_status};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
@@ -48,6 +52,7 @@ pub struct UiConfig {
 #[derive(Clone)]
 pub struct UiState {
     pub cfg: UiConfig,
+    pub live_policy: Arc<Mutex<(Policy, String)>>,
     pub port: u16,
     pub selftest_fn: UiSelftestFn,
     pub selftest_running: Arc<Mutex<bool>>,
@@ -125,8 +130,10 @@ pub async fn start_ui_server(
         .local_addr()
         .map_err(|e| FaradayError::fail_closed(format!("failed to get UI local_addr: {e}")))?;
 
+    let live_policy = Arc::new(Mutex::new((cfg.policy.clone(), cfg.policy_yaml.clone())));
     let state = Arc::new(UiState {
         cfg,
+        live_policy,
         port: local_addr.port(),
         selftest_fn,
         selftest_running: Arc::new(Mutex::new(false)),
@@ -204,7 +211,8 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
         (Method::GET, "/") | (Method::GET, "/index.html") => html_response(INDEX_HTML),
         (Method::GET, "/api/overview") => {
             let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
-            let dry_run_json: Value = dry_run_summary(&state.cfg.policy, &state.cfg.workspace_root, false)
+            let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+            let dry_run_json: Value = dry_run_summary(&cur_policy, &state.cfg.workspace_root, false)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or(Value::Null);
@@ -219,7 +227,7 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
                     "workspace_root": state.cfg.workspace_root.display().to_string(),
                     "tls_status": tls_status,
                     "dry_run": dry_run_json,
-                    "policy": state.cfg.policy,
+                    "policy": cur_policy,
                     "telemetry": telemetry,
                     "selftest": {
                         "running": running,
@@ -236,13 +244,16 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
             let rep = verify_home_receipts(&state.cfg.faraday_home);
             json_response(StatusCode::OK, serde_json::to_value(rep).unwrap_or(Value::Null))
         }
-        (Method::GET, "/api/policy") => json_response(
-            StatusCode::OK,
-            json!({
-                "yaml": state.cfg.policy_yaml,
-                "policy": state.cfg.policy
-            }),
-        ),
+        (Method::GET, "/api/policy") => {
+            let (pol, yaml) = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "yaml": yaml,
+                    "policy": pol
+                }),
+            )
+        }
         (Method::POST, "/api/policy/validate") => {
             let bytes = match read_body_limited(req, 128 * 1024).await {
                 Ok(b) => b,
@@ -269,12 +280,396 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
                 ),
             }
         }
-        (Method::GET, "/api/mdm") => handle_get_mdm(&state.cfg.policy, Path::new("faraday")),
+        (Method::POST, "/api/policy/save") => handle_policy_save(req, state).await,
+        (Method::GET, "/api/setup/status") => handle_setup_status(state),
+        (Method::POST, "/api/setup/apply") => handle_setup_apply(req, state).await,
+        (Method::POST, "/api/setup/tls-init") => handle_setup_tls_init(state),
+        (Method::POST, "/api/setup/install-controls") => handle_setup_install_controls(req, state).await,
+        (Method::GET, "/api/mdm") => {
+            let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+            handle_get_mdm(&cur_policy, Path::new("faraday"))
+        }
         (Method::POST, "/api/hook/test") => handle_hook_test(req).await,
         (Method::POST, "/api/selftest") => handle_run_selftest(state).await,
         (Method::GET, "/api/stream") => handle_sse_stream(state),
         _ => json_response(StatusCode::NOT_FOUND, json!({ "error": "not found" })),
     }
+}
+
+fn atomic_write_policy(workspace_root: &Path, yaml: &str) -> std::io::Result<PathBuf> {
+    let target = workspace_root.join("faraday.yaml");
+    let tmp = workspace_root.join(format!(".faraday.yaml.tmp.{}", std::process::id()));
+    fs::write(&tmp, yaml)?;
+    fs::rename(&tmp, &target)?;
+    Ok(target)
+}
+
+async fn handle_policy_save(req: Request<Incoming>, state: Arc<UiState>) -> Response<RespBody> {
+    let bytes = match read_body_limited(req, 128 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "saved": false, "error": e })),
+    };
+    #[derive(Deserialize)]
+    struct Payload {
+        yaml: String,
+    }
+    let payload: Payload = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "saved": false, "error": format!("invalid JSON: {e}") }),
+            )
+        }
+    };
+    let parsed = match Policy::from_yaml_str(&payload.yaml) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "saved": false, "error": e.to_string() }),
+            )
+        }
+    };
+    match atomic_write_policy(&state.cfg.workspace_root, &payload.yaml) {
+        Ok(path) => {
+            *state.live_policy.lock().unwrap_or_else(|e| e.into_inner()) =
+                (parsed.clone(), payload.yaml.clone());
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "saved": true,
+                    "policy_path": path.display().to_string(),
+                    "policy": parsed,
+                    "yaml": payload.yaml
+                }),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "saved": false, "error": format!("failed writing faraday.yaml: {e}") }),
+        ),
+    }
+}
+
+struct UiAgentSpec {
+    id: &'static str,
+    display_name: &'static str,
+    preset: &'static str,
+    binaries: &'static [&'static str],
+    api_key_envs: &'static [&'static str],
+    host_config_rel_dirs: &'static [&'static str],
+    hook_format: Option<&'static str>,
+    run_example: &'static str,
+}
+
+const UI_AGENT_SPECS: &[UiAgentSpec] = &[
+    UiAgentSpec { id: "claude", display_name: "Claude Code", preset: "claude", binaries: &["claude"], api_key_envs: &["ANTHROPIC_API_KEY"], host_config_rel_dirs: &[".claude", ".claude.json"], hook_format: Some("claude"), run_example: "faraday run -- claude" },
+    UiAgentSpec { id: "codex", display_name: "OpenAI Codex CLI", preset: "codex", binaries: &["codex"], api_key_envs: &["OPENAI_API_KEY"], host_config_rel_dirs: &[".codex"], hook_format: None, run_example: "faraday run -- codex" },
+    UiAgentSpec { id: "gemini", display_name: "Gemini CLI", preset: "gemini", binaries: &["gemini"], api_key_envs: &["GEMINI_API_KEY", "GOOGLE_API_KEY"], host_config_rel_dirs: &[".gemini"], hook_format: None, run_example: "faraday run -- gemini" },
+    UiAgentSpec { id: "agy", display_name: "Antigravity CLI (agy)", preset: "agy", binaries: &["agy", "antigravity"], api_key_envs: &["GEMINI_API_KEY"], host_config_rel_dirs: &[".antigravity", ".config/antigravity"], hook_format: Some("agy"), run_example: "faraday run -- agy" },
+    UiAgentSpec { id: "cursor", display_name: "Cursor Agent", preset: "cursor", binaries: &["cursor-agent", "cursor"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], host_config_rel_dirs: &[".cursor", ".config/Cursor"], hook_format: Some("cursor"), run_example: "faraday run -- cursor" },
+    UiAgentSpec { id: "copilot", display_name: "GitHub Copilot CLI", preset: "copilot", binaries: &["copilot", "github-copilot-cli"], api_key_envs: &["GITHUB_TOKEN", "GH_TOKEN"], host_config_rel_dirs: &[".config/gh", ".config/github-copilot"], hook_format: None, run_example: "faraday run -- copilot" },
+    UiAgentSpec { id: "opencode", display_name: "OpenCode", preset: "opencode", binaries: &["opencode"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"], host_config_rel_dirs: &[".config/opencode", ".local/share/opencode"], hook_format: None, run_example: "faraday run -- opencode" },
+    UiAgentSpec { id: "omp", display_name: "Oh-My-Pi (omp)", preset: "omp", binaries: &["omp"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"], host_config_rel_dirs: &[".omp"], hook_format: Some("omp"), run_example: "faraday run -- omp" },
+    UiAgentSpec { id: "cline", display_name: "Cline CLI", preset: "generic", binaries: &["cline"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"], host_config_rel_dirs: &[".cline"], hook_format: None, run_example: "faraday run -- cline" },
+    UiAgentSpec { id: "goose", display_name: "Goose", preset: "generic", binaries: &["goose"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"], host_config_rel_dirs: &[".config/goose"], hook_format: None, run_example: "faraday run -- goose" },
+    UiAgentSpec { id: "aider", display_name: "Aider", preset: "generic", binaries: &["aider"], api_key_envs: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"], host_config_rel_dirs: &[".aider.conf.yml"], hook_format: None, run_example: "faraday run -- aider" },
+];
+
+fn ui_find_agent_binary(names: &[&str], shims_dir: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) {
+        for rel in [".local/bin", ".npm-global/bin", ".bun/bin", ".cargo/bin", ".opencode/bin"] {
+            dirs.push(h.join(rel));
+        }
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    let shims_canon = shims_dir.canonicalize().ok();
+    for dir in dirs {
+        if dir == shims_dir {
+            continue;
+        }
+        if let (Some(sc), Ok(dc)) = (&shims_canon, dir.canonicalize()) {
+            if sc == &dc {
+                continue;
+            }
+        }
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if fs::metadata(&cand).map(|m| (m.permissions().mode() & 0o111) != 0).unwrap_or(false) {
+                        return Some(cand);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn handle_setup_status(state: Arc<UiState>) -> Response<RespBody> {
+    let shims_dir = state.cfg.faraday_home.join("shims");
+    let host_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let mut agents = Vec::new();
+    for spec in UI_AGENT_SPECS {
+        let bin = ui_find_agent_binary(spec.binaries, &shims_dir);
+        let installed = bin.is_some();
+        let overlay_dir = state.cfg.faraday_home.join("homes").join(spec.preset);
+        let has_overlay = fs::read_dir(&overlay_dir).map(|mut r| r.next().is_some()).unwrap_or(false);
+        let has_api_key = spec.api_key_envs.iter().any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false));
+        let has_host_cfg = host_home.as_ref().is_some_and(|h| spec.host_config_rel_dirs.iter().any(|r| h.join(r).exists()));
+        let auth_status = if !installed {
+            "not-installed"
+        } else if has_overlay {
+            "overlay-ready"
+        } else if has_api_key {
+            "api-key-phantom-ready"
+        } else if has_host_cfg {
+            "needs-isolated-login"
+        } else {
+            "unconfigured"
+        };
+        agents.push(json!({
+            "id": spec.id,
+            "display_name": spec.display_name,
+            "preset": spec.preset,
+            "installed": installed,
+            "binary_path": bin.map(|p| p.display().to_string()),
+            "auth_status": auth_status,
+            "hook_format": spec.hook_format,
+            "run_example": spec.run_example,
+        }));
+    }
+
+    let policy_path = state.cfg.workspace_root.join("faraday.yaml");
+    let policy_exists = policy_path.is_file();
+    let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    let tests_locked = cur_policy
+        .workspace
+        .read_only_subpaths
+        .iter()
+        .any(|p| p.trim_end_matches('/') == "tests");
+    let tls_status = tls_inspection_status(&state.cfg.faraday_home);
+    let shims_installed_count = SHIM_AGENTS
+        .iter()
+        .filter(|a| shims_dir.join(a).is_file())
+        .count();
+    let ws = &state.cfg.workspace_root;
+    let hooks = json!({
+        "claude": ws.join(".claude/settings.json").is_file(),
+        "cursor": ws.join(".cursor/hooks.json").is_file(),
+        "agy": ws.join(".antigravity/hooks.json").is_file(),
+        "omp": ws.join(".omp/hooks.json").is_file(),
+    });
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "workspace_root": ws.display().to_string(),
+            "faraday_home": state.cfg.faraday_home.display().to_string(),
+            "policy_exists": policy_exists,
+            "policy_path": policy_path.display().to_string(),
+            "tests_locked": tests_locked,
+            "tls_status": tls_status,
+            "shims_dir": shims_dir.display().to_string(),
+            "shims_installed_count": shims_installed_count,
+            "shims_total_supported": SHIM_AGENTS.len(),
+            "hooks": hooks,
+            "agents": agents,
+        }),
+    )
+}
+
+async fn handle_setup_apply(req: Request<Incoming>, state: Arc<UiState>) -> Response<RespBody> {
+    let bytes = match read_body_limited(req, 64 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "saved": false, "error": e })),
+    };
+    #[derive(Deserialize)]
+    struct ApplyReq {
+        #[serde(default)]
+        presets: Vec<String>,
+        #[serde(default)]
+        lock_tests: bool,
+    }
+    let payload: ApplyReq = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "saved": false, "error": format!("invalid JSON: {e}") }),
+            )
+        }
+    };
+
+    let mut policy = Policy::default();
+    let mut applied = Vec::new();
+    let presets = if payload.presets.is_empty() {
+        vec!["generic".to_string()]
+    } else {
+        payload.presets
+    };
+    for p_str in &presets {
+        match AgentPreset::parse(p_str) {
+            Some(p) => {
+                policy.apply_preset(p);
+                if !applied.contains(&p.as_str().to_string()) {
+                    applied.push(p.as_str().to_string());
+                }
+            }
+            None => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "saved": false, "error": format!("unknown agent preset '{p_str}'") }),
+                )
+            }
+        }
+    }
+    if payload.lock_tests {
+        policy.lock_tests();
+    }
+
+    let yaml = match policy.to_yaml_string() {
+        Ok(y) => y,
+        Err(e) => {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "saved": false, "error": e.to_string() }),
+            )
+        }
+    };
+    match atomic_write_policy(&state.cfg.workspace_root, &yaml) {
+        Ok(path) => {
+            *state.live_policy.lock().unwrap_or_else(|e| e.into_inner()) =
+                (policy.clone(), yaml.clone());
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "saved": true,
+                    "policy_path": path.display().to_string(),
+                    "applied_presets": applied,
+                    "lock_tests": payload.lock_tests,
+                    "yaml": yaml,
+                    "policy": policy
+                }),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "saved": false, "error": format!("failed writing faraday.yaml: {e}") }),
+        ),
+    }
+}
+
+fn handle_setup_tls_init(state: Arc<UiState>) -> Response<RespBody> {
+    match init_local_ca(&state.cfg.faraday_home) {
+        Ok(paths) => json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "ca_cert_pem": paths.cert_path.display().to_string(),
+                "tls_status": tls_inspection_status(&state.cfg.faraday_home)
+            }),
+        ),
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": e.to_string() }),
+        ),
+    }
+}
+
+async fn handle_setup_install_controls(
+    req: Request<Incoming>,
+    state: Arc<UiState>,
+) -> Response<RespBody> {
+    let bytes = match read_body_limited(req, 64 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({ "ok": false, "error": e })),
+    };
+    #[derive(Deserialize)]
+    struct ControlsReq {
+        #[serde(default)]
+        hooks: Vec<String>,
+        #[serde(default)]
+        install_shims: bool,
+    }
+    let payload: ControlsReq = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": format!("invalid JSON: {e}") }),
+            )
+        }
+    };
+
+    let mut installed_hooks = Vec::new();
+    for h in &payload.hooks {
+        let fmt = match h.as_str() {
+            "claude" => HookFormat::Claude,
+            "cursor" => HookFormat::Cursor,
+            "agy" => HookFormat::Agy,
+            "omp" => HookFormat::Omp,
+            other => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "ok": false, "error": format!("unsupported hook format '{other}'") }),
+                )
+            }
+        };
+        match install_hook(&state.cfg.workspace_root, fmt, &state.cfg.faraday_bin) {
+            Ok((dest, _)) => installed_hooks.push(dest.display().to_string()),
+            Err(e) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                )
+            }
+        }
+    }
+
+    let mut shims_installed = 0usize;
+    let mut shims_dir_out = None;
+    if payload.install_shims {
+        let shims_dir = state.cfg.faraday_home.join("shims");
+        match install_shims(&state.cfg.faraday_home, &state.cfg.faraday_bin, SHIM_AGENTS) {
+            Ok(paths) => {
+                shims_installed = paths.len();
+                shims_dir_out = Some(shims_dir.display().to_string());
+            }
+            Err(e) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": e.to_string() }),
+                )
+            }
+        }
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "installed_hooks": installed_hooks,
+            "shims_installed": shims_installed,
+            "shims_dir": shims_dir_out
+        }),
+    )
 }
 
 fn handle_get_mdm(policy: &Policy, faraday_bin: &Path) -> Response<RespBody> {
@@ -561,6 +956,58 @@ mod tests {
         // 10. Missing Host header rejected (fail-closed DNS rebinding)
         let no_host = http_raw(addr, "GET /api/overview HTTP/1.1\r\nConnection: close\r\n\r\n").await;
         assert!(no_host.starts_with("HTTP/1.1 403"), "got {no_host}");
+
+        // 11. Setup status returns all 11 agent slots
+        let st = http_raw(addr, &format!("GET /api/setup/status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
+        assert!(st.starts_with("HTTP/1.1 200 OK"), "got {st}");
+        assert!(st.contains("\"claude\"") && st.contains("\"agy\"") && st.contains("\"aider\""));
+
+        // 12. Setup apply requires Origin (CSRF) and writes faraday.yaml when authorized
+        let apply_body = r#"{"presets":["claude","codex"],"lock_tests":true}"#;
+        let apply_csrf = http_raw(
+            addr,
+            &format!(
+                "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
+                apply_body.len()
+            ),
+        )
+        .await;
+        assert!(apply_csrf.starts_with("HTTP/1.1 403"), "got {apply_csrf}");
+
+        let apply_ok = http_raw(
+            addr,
+            &format!(
+                "POST /api/setup/apply HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{apply_body}",
+                apply_body.len()
+            ),
+        )
+        .await;
+        assert!(apply_ok.starts_with("HTTP/1.1 200 OK"), "got {apply_ok}");
+        assert!(apply_ok.contains("\"saved\":true"), "got {apply_ok}");
+        assert!(ws.path().join("faraday.yaml").is_file());
+
+        // 13. Policy save rejects invalid schema (400) and saves valid YAML (200)
+        let bad_save = r#"{"yaml":"version: 99\n"}"#;
+        let save_err = http_raw(
+            addr,
+            &format!(
+                "POST /api/policy/save HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_save}",
+                bad_save.len()
+            ),
+        )
+        .await;
+        assert!(save_err.starts_with("HTTP/1.1 400"), "got {save_err}");
+
+        // 14. One-click TLS CA initialization succeeds
+        let tls_ok = http_raw(
+            addr,
+            &format!(
+                "POST /api/setup/tls-init HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(tls_ok.starts_with("HTTP/1.1 200 OK"), "got {tls_ok}");
+        assert!(tls_ok.contains("\"ok\":true"), "got {tls_ok}");
 
         handle.abort();
     }

@@ -69,7 +69,7 @@ fn sign_peer_preamble(key: &[u8], tool: &str, pid: u32) -> String {
     )
 }
 
-/// Execute the complete 10-point live red-team acceptance suite inside ephemeral temp dirs.
+/// Execute the complete 12-point live red-team acceptance suite inside ephemeral temp dirs.
 /// Zero host files (`~/.faraday`, `PATH`, `/etc`, `~/.gemini`) are ever touched.
 pub async fn run_selftest(faraday_bin: &Path) -> SelftestReport {
     let home = tempfile::tempdir().expect("temp faraday home");

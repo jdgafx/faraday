@@ -57,6 +57,22 @@ log() { printf '[faraday] %s\n' "$*"; }
 warn() { printf '[faraday WARN] %s\n' "$*" >&2; }
 die() { printf '[faraday ERROR] %s\n' "$*" >&2; exit 1; }
 
+validate_inputs() {
+  case "$REPO" in
+    *[!A-Za-z0-9._/-]*|""|*..*|/*|*/)
+      die "Invalid --repo '$REPO' (expected owner/repo)"
+      ;;
+    */*) ;;
+    *) die "Invalid --repo '$REPO' (expected owner/repo)" ;;
+  esac
+  case "$VERSION" in
+    latest) ;;
+    *[!A-Za-z0-9._-]*|"")
+      die "Invalid --version '$VERSION' (allowed: latest or [A-Za-z0-9._-]+)"
+      ;;
+  esac
+}
+
 need_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
@@ -135,9 +151,16 @@ install_linux_deps() {
           bwrap_bin="$(command -v bwrap 2>/dev/null || echo /usr/bin/bwrap)"
           if [ "$(id -u)" -eq 0 ] || need_cmd sudo; then
             if [ -f /etc/apparmor.d/bwrap ]; then
-              log "Detected Ubuntu AppArmor userns restriction — adding scoped capability/userns rule to /etc/apparmor.d/local/bwrap..."
+              log "Detected Ubuntu AppArmor userns restriction — merging scoped capability/userns rules into /etc/apparmor.d/local/bwrap..."
               tmp_local="$(mktemp)"
-              printf 'userns,\ncapability net_admin,\nnetwork,\n' >"$tmp_local"
+              if [ -f /etc/apparmor.d/local/bwrap ]; then
+                run_root cat /etc/apparmor.d/local/bwrap >"$tmp_local" 2>/dev/null || true
+              fi
+              for rule in 'userns,' 'capability net_admin,' 'network,'; do
+                if ! grep -Fqx "$rule" "$tmp_local" 2>/dev/null; then
+                  printf '%s\n' "$rule" >>"$tmp_local"
+                fi
+              done
               run_root mkdir -p /etc/apparmor.d/local
               run_root install -m 0644 "$tmp_local" /etc/apparmor.d/local/bwrap
               rm -f "$tmp_local"
@@ -275,6 +298,7 @@ ensure_path_hint() {
 }
 
 main() {
+  validate_inputs
   os="$(uname -s)"
   log "Installing Faraday (${os}/$(uname -m))..."
   if [ "$os" = "Linux" ]; then
@@ -314,7 +338,7 @@ main() {
       esac
     fi
   else
-    log "Done! Run 'faraday setup' inside your project directory to auto-configure detected agents, or 'faraday run -- <agent>'."
+    log "Done! Run 'faraday setup' (CLI wizard) or 'faraday ui' (local web management console) inside your project directory."
   fi
 }
 

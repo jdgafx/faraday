@@ -280,7 +280,7 @@ enum Commands {
         #[arg(long, default_value_t = 120)]
         ttl_secs: i64,
     },
-    /// Run the automated 10-point live red-team acceptance suite (zero host writes).
+    /// Run the automated 12-point live red-team acceptance suite (zero host writes).
     Selftest {
         #[arg(long)]
         json: bool,

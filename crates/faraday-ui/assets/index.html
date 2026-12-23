@@ -575,6 +575,10 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
       <span>Red-Team Lab</span><span class="nav-kbd">5</span>
     </button>
+    <button class="nav-btn" data-tab="setup">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+      <span>Setup &amp; Manage</span><span class="nav-kbd">6</span>
+    </button>
     <div class="sidebar-footer">
       <div>FARADAY_HOME</div>
       <div class="mono-path" id="home-path">—</div>
@@ -590,10 +594,13 @@
           <h1>Security Console</h1>
           <p class="page-sub">Real-time outer-process containment, wire/MCP enforcement, and Ed25519 receipt integrity.</p>
         </div>
-        <button class="btn" id="btn-refresh">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-          Refresh
-        </button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-primary" id="btn-goto-setup">Setup &amp; Manage</button>
+          <button class="btn" id="btn-refresh">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Refresh
+          </button>
+        </div>
       </div>
 
       <div class="grid-posture">
@@ -687,7 +694,7 @@
       <div class="page-head">
         <div>
           <h1>Policy &amp; Kernel Sandbox</h1>
-          <p class="page-sub">Effective Linux/macOS containment layers and live fail-closed YAML schema validator (read-only).</p>
+          <p class="page-sub">Effective Linux/macOS containment layers and fail-closed <code>faraday.yaml</code> editor &amp; validator.</p>
         </div>
       </div>
 
@@ -705,8 +712,11 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">faraday.yaml Schema Validator (Dry-Run)</h2>
-          <button class="btn btn-primary btn-sm" id="btn-validate-yaml">Validate Fail-Closed Schema</button>
+          <h2 class="panel-title">faraday.yaml Editor &amp; Fail-Closed Schema Validator</h2>
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-sm" id="btn-validate-yaml">Validate Schema</button>
+            <button class="btn btn-primary btn-sm" id="btn-save-yaml">Save faraday.yaml</button>
+          </div>
         </div>
         <div class="panel-body">
           <textarea id="yaml-editor" spellcheck="false" aria-label="faraday.yaml editor"></textarea>
@@ -750,18 +760,18 @@
       <div class="page-head">
         <div>
           <h1>Red-Team Lab</h1>
-          <p class="page-sub">Run the live 10-point red-team acceptance suite in ephemeral temp dirs and test pre/post-tool hook guards.</p>
+          <p class="page-sub">Run the live 12-point red-team acceptance suite in ephemeral temp dirs and test pre/post-tool hook guards.</p>
         </div>
-        <button class="btn btn-primary" id="btn-run-selftest">Run 10-Point Live Selftest</button>
+        <button class="btn btn-primary" id="btn-run-selftest">Run 12-Point Live Selftest</button>
       </div>
 
       <div class="panel" style="margin-bottom:14px;">
         <div class="panel-head">
-          <h2 class="panel-title">10-Point Live Acceptance Suite</h2>
+          <h2 class="panel-title">12-Point Live Acceptance Suite</h2>
           <span class="status-pill" id="st-badge">IDLE</span>
         </div>
         <div id="selftest-wrap">
-          <div class="empty-state">Click <strong>Run 10-Point Live Selftest</strong> to execute real OS sandbox, wire DLP/SSRF, stdio MCP rug-pull &amp; Lethal-Trifecta, MDM, fail-closed 103, 7-day pkg cooldown, diff-gate, and Ed25519 receipt checks.</div>
+          <div class="empty-state">Click <strong>Run 12-Point Live Selftest</strong> to execute real OS sandbox, wire DLP/SSRF, stdio MCP rug-pull &amp; Lethal-Trifecta, MDM, fail-closed 103, 7-day pkg cooldown, diff-gate, and Ed25519 receipt checks.</div>
         </div>
       </div>
 
@@ -785,6 +795,69 @@
             <button class="btn btn-primary" id="btn-test-hook">Evaluate</button>
           </div>
           <div id="hook-result" style="margin-top:12px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 6: SETUP & MANAGE -->
+    <section class="view" id="view-setup">
+      <div class="page-head">
+        <div>
+          <h1>Setup &amp; Manage</h1>
+          <p class="page-sub">Auto-detect installed coding agents, generate/update <code>faraday.yaml</code>, initialize TLS Body DLP, and install workspace hooks or PATH shims.</p>
+        </div>
+        <button class="btn" id="btn-refresh-setup">Re-Scan Host</button>
+      </div>
+
+      <div id="setup-banner"></div>
+
+      <div class="panel" style="margin-bottom:14px;">
+        <div class="panel-head">
+          <h2 class="panel-title">Detected Coding Agents (11 Supported)</h2>
+          <div style="display:flex; align-items:center; gap:12px;">
+            <label style="font-size:12px; color:var(--text-dim); display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input type="checkbox" id="chk-lock-tests" />
+              Lock <code>tests/</code> read-only (strict/CI)
+            </label>
+            <button class="btn btn-primary btn-sm" id="btn-apply-setup">Apply Selected Presets &amp; Write faraday.yaml</button>
+          </div>
+        </div>
+        <div id="setup-agents-wrap">
+          <div class="empty-state">Scanning PATH and standard tool directories for installed coding agents...</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">HTTPS Body DLP (Local Root CA)</h2>
+            <span class="status-pill" id="setup-tls-pill">—</span>
+          </div>
+          <div class="panel-body">
+            <p class="c-dim" style="font-size:12px; margin:0 0 12px 0;">Generate a local Root CA inside <code>FARADAY_HOME/ca/</code> so Faraday can inspect encrypted HTTPS payloads for secrets before they leave the sandbox.</p>
+            <div class="mono c-dim" style="font-size:11px; margin-bottom:12px;" id="setup-tls-path">—</div>
+            <button class="btn btn-primary btn-sm" id="btn-init-tls">Initialize Local TLS Root CA</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Workspace Hooks &amp; PATH Shims</h2>
+            <span class="status-pill" id="setup-shims-pill">—</span>
+          </div>
+          <div class="panel-body">
+            <p class="c-dim" style="font-size:12px; margin:0 0 10px 0;">Install deterministic pre/post-tool guard hooks in this repo and transparent PATH wrappers under <code>FARADAY_HOME/shims</code>.</p>
+            <div style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:12px; font-size:12px;">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="chk-hook" value="claude" checked /> Claude (.claude)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="chk-hook" value="cursor" checked /> Cursor (.cursor)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="chk-hook" value="agy" checked /> Antigravity (.antigravity)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" class="chk-hook" value="omp" checked /> omp (.omp)</label>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" id="btn-install-hooks">Install Selected Hooks</button>
+              <button class="btn btn-sm" id="btn-install-shims">Install PATH Shims</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -814,7 +887,8 @@
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tab));
     if (tab === 'mdm' && !state.mdm) loadMdm();
-    if (tab === 'policy' && !$('yaml-editor').value) loadPolicy();
+    if (tab === 'policy') loadPolicy();
+    if (tab === 'setup') loadSetup();
   }
 
   document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
@@ -826,6 +900,7 @@
     else if (e.key === '3') switchTab('policy');
     else if (e.key === '4') switchTab('mdm');
     else if (e.key === '5') switchTab('redteam');
+    else if (e.key === '6') switchTab('setup');
     else if (e.key === 'r') loadOverview();
     else if (e.key === '/') { e.preventDefault(); switchTab('audit'); $('audit-search').focus(); }
   });
@@ -918,7 +993,7 @@
     // Overview feed
     const evs = (t.recent_events || []).slice(0, 8);
     if (!evs.length) {
-      $('overview-feed').innerHTML = `<div class="empty-state">No OCSF events recorded yet. Run the 10-point live selftest in <strong>Red-Team Lab</strong> or wrap an agent with <code>faraday run</code>.</div>`;
+      $('overview-feed').innerHTML = `<div class="empty-state">No OCSF events recorded yet. Run the 12-point live selftest in <strong>Red-Team Lab</strong> or configure agents in <strong>Setup &amp; Manage</strong>.</div>`;
     } else {
       $('overview-feed').innerHTML = `<table><thead><tr><th>Time (UTC)</th><th>Decision</th><th>Event</th><th>Tool</th><th>Target</th><th>Message</th></tr></thead><tbody>`
         + evs.map(ev => `<tr><td class="mono">${esc((ev.time||'').slice(11,19))}</td><td><span class="badge ${badgeClass(ev.status)}">${esc(ev.status)}</span></td><td class="mono">${esc(ev.activity_name)}</td><td class="mono">${esc(ev.faraday?.actor_tool)}</td><td class="mono">${esc(ev.faraday?.target)}</td><td>${esc(ev.message)}</td></tr>`).join('')
@@ -1084,6 +1159,7 @@
 
   // Event bindings
   $('btn-refresh').addEventListener('click', loadOverview);
+  $('btn-goto-setup').addEventListener('click', () => switchTab('setup'));
   $('audit-search').addEventListener('input', renderAuditTable);
   document.querySelectorAll('[data-dec]').forEach(b => b.addEventListener('click', () => {
     state.decFilter = b.dataset.dec;
@@ -1110,6 +1186,113 @@
       : `<div class="err-banner">REJECTED (exit 103): ${esc(data.error)}</div>`;
   });
 
+  $('btn-save-yaml').addEventListener('click', async () => {
+    const res = await fetch('/api/policy/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ yaml: $('yaml-editor').value })
+    });
+    const data = await res.json();
+    if (data.saved) {
+      $('yaml-result').innerHTML = `<div class="ok-banner">SAVED — wrote validated policy to <span class="mono">${esc(data.policy_path)}</span>.</div>`;
+      loadOverview();
+    } else {
+      $('yaml-result').innerHTML = `<div class="err-banner">NOT SAVED (exit 103): ${esc(data.error)}</div>`;
+    }
+  });
+
+  async function loadSetup() {
+    const res = await fetch('/api/setup/status');
+    const st = await res.json();
+    $('chk-lock-tests').checked = !!st.tests_locked;
+    const tlsActive = String(st.tls_status || '').startsWith('ACTIVE');
+    $('setup-tls-pill').className = 'status-pill ' + (tlsActive ? 'ok' : 'warn');
+    $('setup-tls-pill').textContent = tlsActive ? 'BODY DLP READY' : 'HOSTNAME-ONLY';
+    $('setup-tls-path').textContent = st.tls_status || `${st.faraday_home}/ca/faraday-root-ca.pem`;
+    $('setup-shims-pill').className = 'status-pill ' + (st.shims_installed_count > 0 ? 'ok' : '');
+    $('setup-shims-pill').textContent = `${st.shims_installed_count}/${st.shims_total_supported} shims`;
+
+    const authLabel = (s) => ({
+      'overlay-ready': ['badge-pass', 'OAuth overlay ready'],
+      'api-key-phantom-ready': ['badge-pass', 'API key -> PhantomVault'],
+      'needs-isolated-login': ['badge-warn', 'Run faraday login'],
+      'unconfigured': ['badge-neutral', 'Unconfigured'],
+      'not-installed': ['badge-neutral', 'Not installed'],
+    }[s] || ['badge-neutral', s]);
+
+    const rows = (st.agents || []).map(a => {
+      const [cls, lbl] = authLabel(a.auth_status);
+      return `<tr>
+        <td><input type="checkbox" class="chk-agent" data-preset="${esc(a.preset)}" ${a.installed ? 'checked' : ''} /></td>
+        <td style="color:var(--text);font-weight:500;">${esc(a.display_name)}</td>
+        <td><span class="badge ${a.installed ? 'badge-pass' : 'badge-neutral'}">${a.installed ? 'INSTALLED' : 'NOT FOUND'}</span></td>
+        <td><span class="badge ${cls}">${esc(lbl)}</span></td>
+        <td class="mono" style="font-size:11px;">${esc(a.binary_path || '—')}</td>
+        <td class="mono" style="font-size:11px;">${esc(a.run_example)}</td>
+      </tr>`;
+    }).join('');
+    $('setup-agents-wrap').innerHTML = `<table><thead><tr><th style="width:28px;">Use</th><th>Agent</th><th>Host Status</th><th>Auth Mode</th><th>Binary Path</th><th>Run Command</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  $('btn-refresh-setup').addEventListener('click', loadSetup);
+  $('btn-apply-setup').addEventListener('click', async () => {
+    const presets = Array.from(document.querySelectorAll('.chk-agent:checked')).map(c => c.dataset.preset);
+    const lock_tests = $('chk-lock-tests').checked;
+    const res = await fetch('/api/setup/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presets, lock_tests })
+    });
+    const data = await res.json();
+    if (data.saved) {
+      $('setup-banner').innerHTML = `<div class="ok-banner" style="margin-bottom:12px;">Wrote <span class="mono">${esc(data.policy_path)}</span> with presets: <strong>${esc((data.applied_presets || []).join(', '))}</strong>${data.lock_tests ? ' (tests/ locked RO)' : ''}.</div>`;
+      $('yaml-editor').value = data.yaml || '';
+      loadOverview();
+      loadSetup();
+    } else {
+      $('setup-banner').innerHTML = `<div class="err-banner" style="margin-bottom:12px;">Failed: ${esc(data.error)}</div>`;
+    }
+  });
+
+  $('btn-init-tls').addEventListener('click', async () => {
+    const res = await fetch('/api/setup/tls-init', { method: 'POST' });
+    const data = await res.json();
+    if (data.ok) {
+      $('setup-banner').innerHTML = `<div class="ok-banner" style="margin-bottom:12px;">Initialized local Root CA at <span class="mono">${esc(data.ca_cert_pem)}</span>. HTTPS Body DLP is now active.</div>`;
+      loadOverview();
+      loadSetup();
+    } else {
+      $('setup-banner').innerHTML = `<div class="err-banner" style="margin-bottom:12px;">TLS init error: ${esc(data.error)}</div>`;
+    }
+  });
+
+  $('btn-install-hooks').addEventListener('click', async () => {
+    const hooks = Array.from(document.querySelectorAll('.chk-hook:checked')).map(c => c.value);
+    const res = await fetch('/api/setup/install-controls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hooks, install_shims: false })
+    });
+    const data = await res.json();
+    $('setup-banner').innerHTML = data.ok
+      ? `<div class="ok-banner" style="margin-bottom:12px;">Installed ${esc((data.installed_hooks || []).length)} workspace hook config(s): <span class="mono">${esc((data.installed_hooks || []).join(', '))}</span></div>`
+      : `<div class="err-banner" style="margin-bottom:12px;">Hook install error: ${esc(data.error)}</div>`;
+    loadSetup();
+  });
+
+  $('btn-install-shims').addEventListener('click', async () => {
+    const res = await fetch('/api/setup/install-controls', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hooks: [], install_shims: true })
+    });
+    const data = await res.json();
+    $('setup-banner').innerHTML = data.ok
+      ? `<div class="ok-banner" style="margin-bottom:12px;">Installed ${esc(data.shims_installed)} PATH shim(s) in <span class="mono">${esc(data.shims_dir)}</span>.</div>`
+      : `<div class="err-banner" style="margin-bottom:12px;">Shim install error: ${esc(data.error)}</div>`;
+    loadSetup();
+  });
+
   $('btn-copy-mdm').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('mdm-code').textContent || '');
     $('btn-copy-mdm').textContent = 'Copied';
@@ -1133,7 +1316,7 @@
     btn.disabled = true;
     $('st-badge').className = 'status-pill warn';
     $('st-badge').textContent = 'RUNNING...';
-    $('selftest-wrap').innerHTML = `<div class="empty-state">Executing 10 live red-team simulations inside ephemeral TempDirs...</div>`;
+    $('selftest-wrap').innerHTML = `<div class="empty-state">Executing 12 live red-team simulations inside ephemeral TempDirs...</div>`;
     try {
       const res = await fetch('/api/selftest', { method: 'POST' });
       const rep = await res.json();

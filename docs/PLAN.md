@@ -11,7 +11,7 @@
 | `faraday-wire` | Localhost HTTP/HTTPS/WS proxy with HMAC-authenticated peer-PID tool attribution, 70+ pattern pre-DNS outbound DLP (raw + URL/Base64/hex/split-chunk), SSRF & DNS-rebinding defense (blocking loopback, RFC1918, link-local, `169.254.169.254`, raw UDP 53), phantom token vault, opt-in local Root CA TLS inspection, 6-pass inbound prompt-injection sanitizer, bidirectional `stdio`/HTTP MCP firewall with SHA-256 rug-pull detection & Lethal-Trifecta taint gate |
 | `faraday-hooks` | Sub-ms deterministic pre-exec destructive command & inline-script/heredoc guard, `PostToolUse` secret redactor, harness adapters (Agent Plugins 1.1.0 / Antigravity, Claude Code / Cursor, Oh My Pi), duplicate-hook detector, and MDM policy bundle exporter for all 9 major coding agents |
 | `faraday-ci` | `verify-diff` anti-reward-hacking CI gate, `pkg` `--ignore-scripts` + 7-day registry publish cooldown wrapper, and `/dev/tty`-verified human approval gate |
-| `faraday-cli` | Unified `faraday` CLI binary and 10-point live red-team `selftest` suite |
+| `faraday-cli` | Unified `faraday` CLI binary and 12-point live red-team `selftest` suite |
 
 ## Syscall & Process Boundaries
 
