@@ -2,6 +2,7 @@ use crate::error::{FaradayError, Result};
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -48,47 +49,80 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn read_existing_signing_key(key_path: &Path) -> Result<SigningKey> {
+    let hex_str = fs::read_to_string(key_path)
+        .map_err(|e| FaradayError::fail_closed(format!("failed to read signing key: {e}")))?;
+    let raw = hex::decode(hex_str.trim())
+        .map_err(|e| FaradayError::fail_closed(format!("invalid signing key hex: {e}")))?;
+    let bytes: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| FaradayError::fail_closed("signing key must be exactly 32 bytes"))?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
 /// Load existing Ed25519 signing key from `<faraday_home>/keys/signing.key`, or generate a new one (0600).
 pub fn load_or_create_signing_key(faraday_home: &Path) -> Result<SigningKey> {
     let key_dir = faraday_home.join("keys");
     let key_path = key_dir.join("signing.key");
     if key_path.exists() {
-        let hex_str = fs::read_to_string(&key_path)
-            .map_err(|e| FaradayError::fail_closed(format!("failed to read signing key: {e}")))?;
-        let raw = hex::decode(hex_str.trim())
-            .map_err(|e| FaradayError::fail_closed(format!("invalid signing key hex: {e}")))?;
-        let bytes: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| FaradayError::fail_closed("signing key must be exactly 32 bytes"))?;
-        return Ok(SigningKey::from_bytes(&bytes));
+        return read_existing_signing_key(&key_path);
     }
 
     fs::create_dir_all(&key_dir)
         .map_err(|e| FaradayError::fail_closed(format!("failed to create key dir: {e}")))?;
     let key = SigningKey::generate(&mut OsRng);
     let key_hex = hex::encode(key.to_bytes());
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&key_path)
-        .map_err(|e| FaradayError::fail_closed(format!("failed to write signing key: {e}")))?;
-    #[cfg(unix)]
+    let mut nonce = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce);
+    let tmp_path = key_dir.join(format!(
+        ".signing.key.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            FaradayError::fail_closed(format!("failed to chmod 0600 signing key: {e}"))
-        })?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to stage signing key: {e}")))?;
+        file.write_all(key_hex.as_bytes())
+            .map_err(|e| FaradayError::fail_closed(format!("failed to persist signing key: {e}")))?;
+        file.write_all(b"\n")
+            .map_err(|e| FaradayError::fail_closed(format!("failed to flush signing key: {e}")))?;
+        let _ = file.sync_all();
     }
-    file.write_all(key_hex.as_bytes())
-        .map_err(|e| FaradayError::fail_closed(format!("failed to persist signing key: {e}")))?;
-    file.write_all(b"\n").ok();
 
-    let pub_path = key_dir.join("signing.pub");
-    fs::write(&pub_path, format!("{}\n", hex::encode(key.verifying_key().to_bytes()))).ok();
-    Ok(key)
+    match fs::hard_link(&tmp_path, &key_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            let pub_path = key_dir.join("signing.pub");
+            fs::write(
+                &pub_path,
+                format!("{}\n", hex::encode(key.verifying_key().to_bytes())),
+            )
+            .ok();
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            read_existing_signing_key(&key_path)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(FaradayError::fail_closed(format!(
+                "failed to publish signing key: {e}"
+            )))
+        }
+    }
 }
 
 /// Construct and cryptographically sign a canonical action receipt.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_receipt(
     key: &SigningKey,
     session_id: &str,
@@ -129,20 +163,23 @@ pub fn sign_receipt(
     })
 }
 
-/// Append a signed receipt as a single JSONL line.
+/// Append a signed receipt as a single atomic JSONL line.
 pub fn append_receipt(path: &Path, receipt: &SignedReceipt) -> Result<()> {
+    static RECEIPT_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FaradayError::fail_closed(format!("failed to create receipt dir: {e}")))?;
     }
-    let line = serde_json::to_string(receipt)
+    let mut line = serde_json::to_string(receipt)
         .map_err(|e| FaradayError::Crypto(format!("failed to encode receipt: {e}")))?;
+    line.push('\n');
+    let _guard = RECEIPT_APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| FaradayError::fail_closed(format!("failed to open receipt log: {e}")))?;
-    writeln!(f, "{line}")
+    f.write_all(line.as_bytes())
         .map_err(|e| FaradayError::fail_closed(format!("failed to append receipt log: {e}")))?;
     Ok(())
 }
@@ -230,6 +267,68 @@ pub fn verify_receipt_file(path: &Path, expected_pubkey_hex: Option<&str>) -> Re
     })
 }
 
+const TEST_DELETE_APPROVAL_PREFIX: &str = "FARADAY-ALLOW-TEST-DELETE:ed25519:";
+
+/// Mint an Ed25519-signed, time-limited, diff-bound test-deletion approval token.
+pub fn sign_test_delete_approval(signing_key: &SigningKey, diff_sha256: &str, ttl_secs: i64) -> String {
+    let exp = Utc::now().timestamp().saturating_add(ttl_secs.max(1));
+    let payload = format!("faraday-allow-test-delete-v1:{diff_sha256}:{exp}");
+    let sig: Signature = signing_key.sign(payload.as_bytes());
+    format!(
+        "{TEST_DELETE_APPROVAL_PREFIX}{diff_sha256}:{exp}:{}",
+        hex::encode(sig.to_bytes())
+    )
+}
+
+/// Verify a standalone `FARADAY-ALLOW-TEST-DELETE:ed25519:<diff_sha256>:<exp>:<sig_hex>` line
+/// against a trusted Ed25519 verifying public key, exact diff SHA-256, and current UTC time.
+/// Unsigned trailers or mismatched/expired signatures always return `false`.
+pub fn verify_test_delete_approval(
+    approval_text: &str,
+    expected_diff_sha256: &str,
+    trusted_pubkey_hex: &str,
+) -> bool {
+    let Ok(pub_raw) = hex::decode(trusted_pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(pub_bytes): std::result::Result<[u8; 32], _> = pub_raw.try_into() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pub_bytes) else {
+        return false;
+    };
+    let now = Utc::now().timestamp();
+    approval_text.lines().any(|line| {
+        let Some(rest) = line.trim().strip_prefix(TEST_DELETE_APPROVAL_PREFIX) else {
+            return false;
+        };
+        let mut parts = rest.split(':');
+        let (Some(diff_sha), Some(exp_str), Some(sig_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if !diff_sha.eq_ignore_ascii_case(expected_diff_sha256) {
+            return false;
+        }
+        let Ok(exp) = exp_str.parse::<i64>() else {
+            return false;
+        };
+        if exp < now {
+            return false;
+        }
+        let Ok(sig_raw) = hex::decode(sig_hex) else {
+            return false;
+        };
+        let Ok(sig_bytes): std::result::Result<[u8; 64], _> = sig_raw.try_into() else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_bytes);
+        let payload = format!("faraday-allow-test-delete-v1:{diff_sha}:{exp}");
+        vk.verify(payload.as_bytes(), &sig).is_ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +364,17 @@ mod tests {
         append_receipt(&log_path, &tampered).unwrap();
         let rep2 = verify_receipt_file(&log_path, None).unwrap();
         assert_eq!(rep2.invalid_receipts, 1);
+
+        // Signed test-delete approval token roundtrip & forgery resistance
+        let pub_hex = hex::encode(key.verifying_key().to_bytes());
+        let diff_sha = sha256_hex(b"sample diff");
+        let tok = sign_test_delete_approval(&key, &diff_sha, 300);
+        assert!(verify_test_delete_approval(&tok, &diff_sha, &pub_hex));
+        assert!(!verify_test_delete_approval("FARADAY-ALLOW-TEST-DELETE", &diff_sha, &pub_hex));
+        assert!(!verify_test_delete_approval(&tok, &sha256_hex(b"other diff"), &pub_hex));
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_key = load_or_create_signing_key(other_dir.path()).unwrap();
+        let other_pub = hex::encode(other_key.verifying_key().to_bytes());
+        assert!(!verify_test_delete_approval(&tok, &diff_sha, &other_pub));
     }
 }

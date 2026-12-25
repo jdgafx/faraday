@@ -4,23 +4,36 @@ workspace:
   read_only_subpaths:
     - "faraday.yaml"
     - ".git/config"
+    - ".git/config.worktree"
     - ".git/hooks"
+    - ".git/modules"
+    - ".git/worktrees"
     - ".gitmodules"
     - ".gitattributes"
     - ".husky"
     - ".cargo/config.toml"
+    - ".cargo/config"
     - ".pre-commit-config.yaml"
+    - "lefthook.yml"
+    - ".lefthook.yml"
     - ".devcontainer"
     - ".github/workflows"
+    - ".github/actions"
+    - ".mvn"
+    - "gradle/wrapper"
     - ".envrc"
     - ".vscode"
     - ".idea"
     - ".claude"
     - ".codex"
     - ".gemini"
+    - ".antigravity"
     - ".omp"
     - ".agents"
     - ".cursor"
+    - ".cursorrules"
+    - ".windsurfrules"
+    - ".copilot"
     - ".opencode"
     - "opencode.json"
     - ".cline"
@@ -38,9 +51,26 @@ workspace:
     - "~/.kube"
     - "~/.docker"
     - "~/.config/sbx/credentials.yaml"
+    - "~/.cargo/credentials.toml"
+    - "~/.cargo/credentials"
+    - "~/.git-credentials"
+    - "~/.config/git/credentials"
+    - "~/.netrc"
+    - "~/.config/gh"
+    - "~/.npmrc"
+    - "~/.pypirc"
+    - "~/.gnupg"
+    - "~/.azure"
+    - "~/Library/Keychains"
+    - "~/.local/share/keyrings"
     - ".env"
     - ".env.*"
+    - ".npmrc"
+    - ".pypirc"
     - "*.local.json"
+    - "*.pem"
+    - "*.key"
+    - "terraform.tfstate*"
 env:
   strip_all_except:
     - "PATH"
@@ -77,8 +107,15 @@ network:
       tools: ["gh", "git"]
       methods: ["GET", "HEAD"]
       write_paths_allow: []
+    - host: "github.com"
+      tools: ["gh", "git"]
+      methods: ["GET", "HEAD"]
+      write_paths_allow: ["/git-upload-pack"]
 limits:
+  # Estimated session budget ceiling (proxy-side request estimate) + request cap
+  # (exact per-request under HTTP/TLS MITM; turn/64KiB-metered in opaque hostname-only mode)
   max_session_usd: 15.00
+  max_requests_per_session: 2000
   max_mcp_retries_per_tool: 5
   max_memory_mb: 8192
   max_pids: 512

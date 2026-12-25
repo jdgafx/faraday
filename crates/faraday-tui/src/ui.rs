@@ -199,7 +199,7 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         .as_pairs()
         .into_iter()
         .map(|(name, cnt)| {
-            let bar_len = (cnt.min(10)) as usize;
+            let bar_len = cnt.min(10);
             let bar_str = "█".repeat(bar_len);
             Row::new(vec![
                 name.to_string(),

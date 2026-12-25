@@ -64,10 +64,9 @@ impl Theme {
     }
 
     pub fn title_style(&self, active: bool) -> Style {
-        let s = Style::default()
+        Style::default()
             .fg(if active { self.accent } else { self.text })
-            .add_modifier(Modifier::BOLD);
-        s
+            .add_modifier(Modifier::BOLD)
     }
 
     pub fn decision_style(&self, decision: &str) -> Style {

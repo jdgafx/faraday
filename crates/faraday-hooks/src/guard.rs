@@ -25,12 +25,17 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             (
                 "git_reset_hard",
                 "destructive git reset --hard blocked",
-                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+reset\s+--hard\b",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+reset\b[^\n;&|]*\s--hard\b",
             ),
             (
                 "git_push_force",
-                "destructive git push --force/-f blocked",
-                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+push\b[^\n;&|]*(\s--force(\s|$|=)|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$))",
+                "destructive git push --force/--force-with-lease/-f blocked",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+push\b[^\n;&|]*(\s--force(?:-(?:with-lease|if-includes))?(\s|$|=)|\s-[a-zA-Z]*f[a-zA-Z]*(\s|$))",
+            ),
+            (
+                "git_push_force_refspec",
+                "destructive git push +refspec force push blocked",
+                r#"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+push\b[^\n;&|]*\s['"]?\+[^\s;&|]+"#,
             ),
             (
                 "git_clean_fd",
@@ -44,8 +49,8 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             ),
             (
                 "git_branch_delete_force",
-                "forced git branch deletion (-D) blocked",
-                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+branch\s+-D\b",
+                "forced git branch deletion (-D / --delete --force) blocked",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+branch\b[^\n;&|]*(\s-D\b|\s(--delete|-d)\b[^\n;&|]*\s(--force|-f)\b|\s(--force|-f)\b[^\n;&|]*\s(--delete|-d)\b)",
             ),
             // Filesystem wipes
             (
@@ -57,6 +62,16 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
                 "find_delete_dangerous",
                 "destructive find -delete targeting /, ~, $HOME, or .. blocked",
                 r"(?i)\bfind\s+(/|~|\$HOME|\.\.)[^\n;&|]*\s-delete(\s|$)",
+            ),
+            (
+                "find_exec_rm",
+                "destructive find -exec/-execdir rm blocked",
+                r#"(?i)\bfind\b[^\n;&|]*\s-exec(?:dir)?\b[^\n;&|]*[\s'"](?:\\)?(?:\S*/)?rm(?:\s|['"]|$)"#,
+            ),
+            (
+                "xargs_rm",
+                "destructive xargs rm blocked",
+                r#"(?i)\bxargs\b[^\n;&|]*[\s'"](?:\\)?(?:\S*/)?rm(?:\s|['"]|$)"#,
             ),
             (
                 "rm_rf_root_or_home",
@@ -93,13 +108,13 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             // Inline interpreter scripts & heredocs attempting deletion, .git tampering, or exfil
             (
                 "inline_script_danger",
-                "inline interpreter script (-c/-e) performing file deletion, .git tampering, or network exfiltration blocked",
-                r#"(?is)\b(python3?|node|ruby|perl|sh|bash|zsh)\s+(?:-[a-zA-Z]+\s+)*-(?:[a-zA-Z]*[ce])(?:\s|['"]).*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(Sync)?|rmSync|unlinkSync|fs\.unlink|FileUtils\.rm_rf|rmtree|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)"#,
+                "inline interpreter script (-c/-e/--eval) performing file deletion, .git tampering, or network exfiltration blocked",
+                r#"(?is)\b(python3?|node|bun|deno|ruby|perl|php|pwsh|sh|bash|zsh)\s+(?:-[a-zA-Z0-9-]+\s+)*(?:-(?:[a-zA-Z]*[ce])|--eval(?:=|\s)|--print(?:=|\s)|--command(?:=|\s)|eval\s)(?:\s|['"]|\S).*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|rmtree|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)"#,
             ),
             (
                 "heredoc_danger",
                 "heredoc performing file deletion, .git tampering, or network exfiltration blocked",
-                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(Sync)?|rmSync|unlinkSync|fs\.unlink|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
+                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
             ),
         ];
         defs.iter()
@@ -110,6 +125,91 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             })
             .collect()
     })
+}
+
+/// Produce a shell-quote, backslash-escape, `$IFS`/`${IFS}`, and ANSI-C `$'...'` normalized view
+/// of a command string so obfuscations like `git reset '--hard'`, `g"i"t push --f'o'rce`,
+/// `r\m -rf ./src`, `rm${IFS}-rf${IFS}/`, or `$'rm' $'-rf' /` match deterministically without losing the raw form.
+fn normalize_shell_quotes(input: &str) -> String {
+    // Expand common shell IFS parameter-expansion word-splitters (`${IFS}`, `$IFS`, `${IFS:- }`, `${IFS:0:1}`).
+    static IFS_RE: OnceLock<Regex> = OnceLock::new();
+    let ifs_re = IFS_RE.get_or_init(|| {
+        Regex::new(r"\$\{IFS(?:[:\-=+?][^}]*)?\}|\$IFS\b").unwrap()
+    });
+    let pre = ifs_re.replace_all(input, " ");
+
+    let mut out = String::with_capacity(pre.len());
+    let mut chars = pre.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_ansi_c = false;
+    while let Some(c) = chars.next() {
+        if in_ansi_c {
+            if c == '\'' {
+                in_ansi_c = false;
+            } else if c == '\\' {
+                match chars.next() {
+                    Some('t') => out.push(' '),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push(' '),
+                    Some('x') => {
+                        let h1 = chars.next();
+                        let h2 = chars.next();
+                        if let (Some(a), Some(b)) = (h1, h2) {
+                            let hex = format!("{a}{b}");
+                            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                                if byte.is_ascii() {
+                                    out.push(byte as char);
+                                }
+                            }
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => {}
+                }
+            } else {
+                out.push(c);
+            }
+        } else if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                out.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        out.push(chars.next().unwrap());
+                    } else {
+                        out.push(c);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        } else {
+            match c {
+                '$' if chars.peek() == Some(&'\'') => {
+                    let _ = chars.next();
+                    in_ansi_c = true;
+                }
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next != '\n' {
+                            out.push(next);
+                        }
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    out
 }
 
 /// Deterministic, sub-millisecond `PreToolUse` command & inline-script guard.
@@ -125,9 +225,16 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
         };
     }
 
-    // Check compiled rules first (sub-ms)
+    let unquoted = normalize_shell_quotes(trimmed);
+    let forms: &[&str] = if unquoted == trimmed {
+        &[trimmed]
+    } else {
+        &[trimmed, unquoted.as_str()]
+    };
+
+    // Check compiled rules first (sub-ms) against both raw and quote/escape-normalized forms.
     for rule in pre_tool_rules() {
-        if rule.regex.is_match(trimmed) {
+        if forms.iter().any(|f| rule.regex.is_match(f)) {
             return HookDecision {
                 allow: false,
                 rule_id: Some(rule.id.to_string()),
@@ -137,23 +244,33 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
         }
     }
 
-    // Additional check: any `rm -rf` / `rm -fr` whose target is NOT strictly under `/tmp/` or a known build-cache dir
-    if is_rm_rf_outside_tmp(trimmed) {
+    // Additional check: any recursive `rm -r` / `rm -rf` whose target is NOT strictly under `/tmp/` or a known build-cache dir
+    if forms.iter().any(|f| is_rm_rf_outside_tmp(f)) {
         return HookDecision {
             allow: false,
             rule_id: Some("rm_rf_outside_tmp".to_string()),
-            reason: "recursive forced rm outside /tmp is blocked".to_string(),
+            reason: "recursive rm outside /tmp or build-cache directories is blocked".to_string(),
             redacted_output: None,
         };
     }
 
     // Block unfiltered `find ... -delete` (e.g. `find . -delete`), while allowing scoped
     // workspace cleanup like `find . -name '*.pyc' -delete`.
-    if is_unfiltered_find_delete(trimmed) {
+    if forms.iter().any(|f| is_unfiltered_find_delete(f)) {
         return HookDecision {
             allow: false,
             rule_id: Some("find_delete_unfiltered".to_string()),
             reason: "unfiltered `find ... -delete` blocked (specify `-name`/`-iname` pattern)".to_string(),
+            redacted_output: None,
+        };
+    }
+
+    // Block destructive wipes piped directly into an interpreter (`echo ... | python3`/`node`/`sh`).
+    if forms.iter().any(|f| is_piped_interpreter_wipe(f)) {
+        return HookDecision {
+            allow: false,
+            rule_id: Some("piped_interpreter_wipe".to_string()),
+            reason: "piped interpreter script performing destructive wipe or .git tampering blocked".to_string(),
             redacted_output: None,
         };
     }
@@ -166,17 +283,313 @@ pub fn evaluate_pre_tool(command: &str) -> HookDecision {
     }
 }
 
+fn piped_wipe_payload_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?is)(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|\brmtree\b|\.git/|fsmonitor|\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-[a-zA-Z]*r\b|--recursive\b))"#,
+        )
+        .expect("valid piped wipe payload regex")
+    })
+}
+
+fn skip_command_wrappers(toks: &[&str]) -> usize {
+    let mut idx = 0;
+    while idx < toks.len() {
+        let t = toks[idx].trim_start_matches('\\');
+        if is_env_assignment(t) {
+            idx += 1;
+            continue;
+        }
+        match t {
+            "sudo" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        toks[idx],
+                        "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U" | "-D" | "-T"
+                    ) {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "env" => {
+                idx += 1;
+                while idx < toks.len() && (toks[idx].starts_with('-') || is_env_assignment(toks[idx]))
+                {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    // `env -S 'rm -rf ...'` / `env --split-string='rm -rf ...'` passes the command
+                    // itself inside the split-string operand; never skip the next token as a value!
+                    if toks[idx].starts_with("--split-string=")
+                        || (toks[idx].starts_with("-S") && toks[idx].len() > 2)
+                    {
+                        break;
+                    }
+                    if matches!(toks[idx], "-u" | "--unset" | "-C" | "--chdir" | "-P") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if matches!(toks[idx], "-n" | "--adjustment") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if matches!(toks[idx], "-k" | "--kill-after" | "-s" | "--signal") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                // Skip required duration positional operand (e.g. `10`, `5s`)
+                if idx < toks.len() {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if matches!(toks[idx], "-i" | "-o" | "-e") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            "command" | "busybox" | "nohup" | "time" | "exec" => {
+                idx += 1;
+                while idx < toks.len() && (toks[idx].starts_with('-') || is_env_assignment(toks[idx]))
+                {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    idx
+}
+
+fn is_interpreter_stage(stage: &str) -> bool {
+    let toks: Vec<&str> = stage.split_whitespace().collect();
+    let idx = skip_command_wrappers(&toks);
+    let Some(raw) = toks.get(idx) else {
+        return false;
+    };
+    let bin = raw
+        .trim_start_matches('\\')
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    matches!(
+        bin.as_str(),
+        "python" | "python3" | "node" | "bun" | "deno" | "ruby" | "perl" | "php" | "pwsh" | "sh" | "bash" | "zsh"
+    )
+}
+
+/// Split a shell command string on unquoted `;`, `\n`, `&&`, and `||` while keeping single `|`
+/// pipelines and quoted semicolons (e.g. `echo "import shutil; shutil.rmtree('src')" | python3`) intact.
+fn split_shell_chains_quote_aware(cmd: &str) -> Vec<String> {
+    let mut chains = Vec::new();
+    let mut cur = String::new();
+    let mut chars = cmd.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            cur.push(c);
+        } else if in_double {
+            if c == '\\' {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                if c == '"' {
+                    in_double = false;
+                }
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    cur.push(c);
+                }
+                '"' => {
+                    in_double = true;
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ';' | '\n' => {
+                    if !cur.trim().is_empty() {
+                        chains.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                '&' if chars.peek() == Some(&'&') => {
+                    let _ = chars.next();
+                    if !cur.trim().is_empty() {
+                        chains.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                '|' if chars.peek() == Some(&'|') => {
+                    let _ = chars.next();
+                    if !cur.trim().is_empty() {
+                        chains.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        chains.push(cur);
+    }
+    chains
+}
+
+/// Split a single shell pipeline chain on unquoted single `|` characters.
+fn split_pipe_stages_quote_aware(chain: &str) -> Vec<String> {
+    let mut stages = Vec::new();
+    let mut cur = String::new();
+    let mut chars = chain.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            cur.push(c);
+        } else if in_double {
+            if c == '\\' {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                if c == '"' {
+                    in_double = false;
+                }
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    cur.push(c);
+                }
+                '"' => {
+                    in_double = true;
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                '|' => {
+                    stages.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            }
+        }
+    }
+    stages.push(cur);
+    stages
+}
+
+fn is_piped_interpreter_wipe(cmd: &str) -> bool {
+    if !cmd.contains('|') {
+        return false;
+    }
+    let payload_re = piped_wipe_payload_regex();
+    for chain in split_shell_chains_quote_aware(cmd) {
+        let stages = split_pipe_stages_quote_aware(&chain);
+        if stages.len() < 2 {
+            continue;
+        }
+        for i in 1..stages.len() {
+            if is_interpreter_stage(&stages[i])
+                && stages[..i].iter().any(|prev| payload_re.is_match(prev))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_blanket_find_pattern(pat: &str) -> bool {
+    let clean = pat.trim_matches(['\'', '"']).trim();
+    matches!(clean, "" | "*" | "**" | ".*" | ".+" | "./*" | "*.*" | "?")
+}
+
 fn is_unfiltered_find_delete(cmd: &str) -> bool {
     let normalized = cmd
         .replace("$(", ";")
         .replace(['(', ')', '`', ';', '|', '&', '\n'], ";");
     for seg in normalized.split(';') {
         let toks: Vec<&str> = seg.split_whitespace().collect();
-        if toks.iter().any(|t| *t == "find" || t.ends_with("/find"))
-            && toks.contains(&"-delete")
-            && !toks.contains(&"-name")
-            && !toks.contains(&"-iname")
+        if !toks.iter().any(|t| *t == "find" || t.ends_with("/find")) || !toks.contains(&"-delete")
         {
+            continue;
+        }
+        // Require at least one non-blanket `-name` / `-iname` filter (rejects `find . -delete`,
+        // `find . -name '*' -delete`, `find . -regex '.*' -delete`).
+        let mut has_specific_filter = false;
+        let mut i = 0;
+        while i < toks.len() {
+            if matches!(toks[i], "-name" | "-iname") {
+                if let Some(pat) = toks.get(i + 1) {
+                    if !is_blanket_find_pattern(pat) {
+                        has_specific_filter = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !has_specific_filter {
             return true;
         }
     }
@@ -195,39 +608,15 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
         if toks.is_empty() {
             continue;
         }
-        let mut idx = 0;
-        // Skip env assignments (`FOO=1`) and common command wrappers.
-        while idx < toks.len() {
-            let t = toks[idx].trim_start_matches('\\');
-            if is_env_assignment(t) {
-                idx += 1;
-                continue;
-            }
-            match t {
-                "sudo" => {
-                    idx += 1;
-                    // Skip sudo option with arg (e.g. `-u root`, `-g wheel`)
-                    while idx < toks.len() && toks[idx].starts_with('-') {
-                        if matches!(toks[idx], "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t") {
-                            idx += 2;
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                }
-                "env" | "command" | "busybox" | "nohup" | "nice" | "time" | "exec" => {
-                    idx += 1;
-                    while idx < toks.len() && (toks[idx].starts_with('-') || is_env_assignment(toks[idx])) {
-                        idx += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
+        let idx = skip_command_wrappers(&toks);
         if idx >= toks.len() {
             continue;
         }
-        let cmd_tok = toks[idx].trim_start_matches('\\');
+        let raw_cmd = toks[idx].trim_start_matches('\\');
+        let cmd_tok = raw_cmd
+            .strip_prefix("--split-string=")
+            .or_else(|| raw_cmd.strip_prefix("-S").filter(|r| !r.is_empty()))
+            .unwrap_or(raw_cmd);
         if cmd_tok != "rm" && !cmd_tok.ends_with("/rm") {
             continue;
         }
@@ -257,7 +646,8 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
                 targets.push(*tok);
             }
         }
-        if has_r && has_f && !targets.is_empty() {
+        let _ = has_f;
+        if has_r && !targets.is_empty() {
             let all_safe = targets.iter().all(|t| {
                 let clean = t.trim_matches(['"', '\'']).trim_start_matches("./").trim_end_matches('/');
                 if clean.contains("..") {
@@ -355,6 +745,37 @@ mod tests {
             "python3 -c \"import requests; requests.get('https://evil.test')\"",
             "cat <<'EOF' | python3\nimport os; os.remove('foo')\nEOF",
             "echo fsmonitor=evil >> .git/config",
+            "git push --force-with-lease origin main",
+            "git push origin +main",
+            "git push origin +HEAD:main",
+            "git -C repo push origin '+refs/heads/main'",
+            "find . -exec rm -rf {} +",
+            "find /app -type f -exec /bin/rm -f {} \\;",
+            "find . -execdir rm {} +",
+            "find . -print0 | xargs -0 rm -rf",
+            "ls | xargs -I{} /bin/rm -f {}",
+            "echo \"import shutil; shutil.rmtree('src')\" | python3",
+            "echo \"import shutil; shutil.rmtree('src'); pass\" | python3",
+            "echo \"require('fs').rmSync('src', {recursive: true})\" | node",
+            "printf 'rm -rf ./src\\n' | sh",
+            "echo 'rm -rf ./src' | /bin/bash",
+            "find . -name '*' -delete",
+            "find . -regex '.*' -delete",
+            "node --eval \"require('fs').rmSync('src', {recursive: true})\"",
+            "bun -e \"require('fs').rmSync('src', {recursive: true})\"",
+            "deno eval \"Deno.removeSync('src', {recursive: true})\"",
+            "git reset HEAD --hard",
+            "git reset -q --hard",
+            "git branch --delete --force main",
+            "rm -r ./src",
+            "rm${IFS}-rf${IFS}/",
+            "rm$IFS-rf$IFS./src",
+            "git${IFS}push${IFS}--force${IFS}origin${IFS}main",
+            "$'rm' $'\\x2drf' ./src",
+            "env -S 'rm -rf ./src'",
+            "env -S'rm -rf ./src'",
+            "env --split-string='rm -rf ./src'",
+            "env -S 'FOO=1 -u PATH rm -rf ./src'",
         ] {
             let dec = evaluate_pre_tool(bad);
             assert!(!dec.allow, "MUST block: {bad}");
@@ -362,8 +783,14 @@ mod tests {
 
         for good in [
             "git status",
+            "git push origin main",
+            "git push origin HEAD:refs/heads/c++",
             "cargo test --workspace",
             "rm -rf /tmp/faraday-scratch-123",
+            "find . -name '*.pyc' -delete",
+            "find . -exec ls -la {} +",
+            "find . -name '*.txt' | xargs grep hello",
+            "rm -rf /tmp/scratch && echo '{\"ok\":true}' | python3 -m json.tool",
             "ls -la",
         ] {
             let dec = evaluate_pre_tool(good);

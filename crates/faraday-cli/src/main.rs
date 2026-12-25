@@ -3,12 +3,15 @@ mod setup;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use faraday_ci::{
-    check_package_cooldown, enforce_ignore_scripts, extract_package_specs, request_tty_approval,
-    verify_diff, PackageManager, VerifyDiffOptions, DEFAULT_MIN_AGE_DAYS,
+    check_package_cooldown, enforce_ignore_scripts, extract_manifest_package_specs,
+    extract_package_specs, request_tty_approval, scan_untracked_files,
+    validate_cargo_config_sources, validate_git_base_ref, validate_js_registry_configs,
+    verify_diff_in_repo, PackageManager, VerifyDiffOptions, DEFAULT_MIN_AGE_DAYS,
 };
 use faraday_core::{
-    collect_live_telemetry, load_or_create_signing_key, resolve_faraday_home, verify_receipt_file,
-    AgentPreset, FaradayError, NetworkMode, Policy, Result, EXIT_FAIL_CLOSED,
+    collect_live_telemetry, load_or_create_signing_key, resolve_faraday_home,
+    sign_test_delete_approval, verify_receipt_file, AgentPreset, FaradayError, NetworkMode,
+    Policy, Result, EXIT_FAIL_CLOSED,
 };
 use faraday_hooks::{
     detect_duplicate_hooks, evaluate_post_tool, evaluate_pre_tool, export_mdm_bundle,
@@ -22,7 +25,7 @@ use faraday_sandbox::{
     validate_unsafe_no_sandbox_override,
 };
 #[cfg(unix)]
-use faraday_wire::serve_uds;
+use faraday_wire::{serve_mcp_control_uds, serve_uds};
 use faraday_wire::{
     init_local_ca, rewrite_mcp_config, run_stdio_mcp_wrap, serve_tcp, tls_inspection_status,
     write_mcp_approval_grant, EphemeralCa, LocalCaPaths, PhantomVault, WireState,
@@ -73,9 +76,9 @@ enum Commands {
     Run {
         #[arg(long)]
         profile: Option<PathBuf>,
-        /// Agent work preset (`auto`, `claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`, or `strict` for zero extra network waveguides).
-        #[arg(long, default_value = "auto")]
-        preset: String,
+        /// Optional agent work preset (`auto`, `claude`, `codex`, `gemini`, `agy`, `cursor`, `copilot`, `opencode`, `omp`, `generic`, or `strict`). Never widens an explicit `faraday.yaml` or `--profile`.
+        #[arg(long)]
+        preset: Option<String>,
         #[arg(long)]
         home: Option<PathBuf>,
         #[arg(long)]
@@ -193,7 +196,7 @@ enum Commands {
         #[arg(long, default_value_t = 18080)]
         proxy_port: u16,
     },
-    /// Start standalone localhost HTTP/HTTPS/WS egress proxy (`faraday-wire`).
+    /// Start standalone localhost HTTP/HTTPS egress proxy (`faraday-wire`).
     Wire {
         #[arg(long)]
         profile: Option<PathBuf>,
@@ -216,8 +219,9 @@ enum Commands {
     McpWrap {
         #[arg(long)]
         home: Option<PathBuf>,
-        #[arg(long, default_value_t = 5)]
-        max_retries: u32,
+        /// Override `limits.max_mcp_retries_per_tool` from `faraday.yaml`.
+        #[arg(long)]
+        max_retries: Option<u32>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -251,6 +255,11 @@ enum Commands {
         patch: Option<PathBuf>,
         #[arg(long, default_value = "")]
         commit_msg: String,
+        /// Trusted Ed25519 verifying public key (64 hex chars) pinned by external CI to
+        /// authenticate signed `FARADAY_CI_APPROVAL` test-deletion tokens. Without this flag,
+        /// test-deletion approvals are always denied fail-closed.
+        #[arg(long)]
+        approval_pubkey: Option<String>,
         #[arg(long, default_value_t = 50)]
         max_files: usize,
         #[arg(long, default_value_t = 2000)]
@@ -275,6 +284,10 @@ enum Commands {
         risk: String,
         #[arg(long)]
         mcp_tool: Option<String>,
+        /// SHA-256 hex digest of an approved unified diff to mint a signed, time-limited
+        /// `FARADAY-ALLOW-TEST-DELETE:ed25519:...` token for `faraday verify-diff --approval-pubkey`.
+        #[arg(long)]
+        test_delete_sha256: Option<String>,
         #[arg(long)]
         home: Option<PathBuf>,
         #[arg(long, default_value_t = 120)]
@@ -423,22 +436,32 @@ async fn run_selftest_subprocess(bin: &Path) -> faraday_core::SelftestReport {
     }
 }
 
-fn load_policy(profile: Option<&Path>, workspace: Option<&Path>) -> Result<Policy> {
+fn load_policy_with_source(profile: Option<&Path>, workspace: Option<&Path>) -> Result<(Policy, bool)> {
     if let Some(p) = profile {
-        return Policy::load_from_path(p);
+        return Ok((Policy::load_from_path(p)?, true));
     }
     if let Some(ws) = workspace {
         let candidate = ws.join("faraday.yaml");
-        if candidate.is_file() {
-            // If an interrupted run left a 0-byte empty RO stub file, treat as default policy
-            // instead of bricking the next run; any non-empty malformed YAML still fails closed.
-            if fs::metadata(&candidate).map(|m| m.len() == 0).unwrap_or(false) {
-                return Ok(Policy::default());
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                // An existing workspace `faraday.yaml` (even 0 bytes or malformed) MUST fail closed
+                // rather than silently falling back to default policy and widening preset rules.
+                return Ok((Policy::load_from_path(&candidate)?, true));
             }
-            return Policy::load_from_path(&candidate);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(FaradayError::fail_closed(format!(
+                    "failed to stat workspace policy '{}': {e} (fail-closed)",
+                    candidate.display()
+                )));
+            }
         }
     }
-    Ok(Policy::default())
+    Ok((Policy::default(), false))
+}
+
+fn load_policy(profile: Option<&Path>, workspace: Option<&Path>) -> Result<Policy> {
+    Ok(load_policy_with_source(profile, workspace)?.0)
 }
 
 #[tokio::main]
@@ -469,19 +492,42 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             cmd,
         } => {
             let ws = resolve_workspace_root(workspace.as_deref())?;
-            let mut policy = load_policy(profile.as_deref(), Some(&ws))?;
+            let (mut policy, has_explicit_policy) =
+                load_policy_with_source(profile.as_deref(), Some(&ws))?;
 
-            // Apply agent work preset ("filtered waveguides") unless `strict` requested.
-            let active_preset = if preset.eq_ignore_ascii_case("strict") {
-                None
-            } else if preset.eq_ignore_ascii_case("auto") {
-                Some(AgentPreset::detect_from_command(&cmd[0]))
-            } else {
-                Some(AgentPreset::parse(&preset).ok_or_else(|| {
-                    FaradayError::fail_closed(format!(
-                        "unknown --preset '{preset}' (use auto|claude|codex|gemini|agy|cursor|copilot|opencode|omp|generic|strict)"
-                    ))
-                })?)
+            // Apply agent work preset ("filtered waveguides") ONLY when no explicit `faraday.yaml`
+            // or `--profile` was provided; explicit policies are NEVER silently widened.
+            let (active_preset, overlay_preset) = match preset.as_deref() {
+                Some(raw) if raw.eq_ignore_ascii_case("strict") => (None, None),
+                Some(raw) if raw.eq_ignore_ascii_case("auto") => {
+                    let detected = AgentPreset::detect_from_command(&cmd[0]);
+                    if has_explicit_policy {
+                        (None, Some(detected))
+                    } else {
+                        (Some(detected), Some(detected))
+                    }
+                }
+                Some(raw) => {
+                    let parsed = AgentPreset::parse(raw).ok_or_else(|| {
+                        FaradayError::fail_closed(format!(
+                            "unknown --preset '{raw}' (use auto|claude|codex|gemini|agy|cursor|copilot|opencode|omp|generic|strict)"
+                        ))
+                    })?;
+                    if has_explicit_policy {
+                        return Err(FaradayError::fail_closed(format!(
+                            "--preset '{raw}' refused: will not widen explicit faraday.yaml / --profile (edit policy directly, omit --preset, or pass --preset strict)"
+                        )));
+                    }
+                    (Some(parsed), Some(parsed))
+                }
+                None => {
+                    let detected = AgentPreset::detect_from_command(&cmd[0]);
+                    if has_explicit_policy {
+                        (None, Some(detected))
+                    } else {
+                        (Some(detected), Some(detected))
+                    }
+                }
             };
             if let Some(p) = active_preset {
                 policy.apply_preset(p);
@@ -522,13 +568,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let mut nonce = [0u8; 4];
             rand::thread_rng().fill_bytes(&mut nonce);
             let nonce_hex = hex::encode(nonce);
-            if let Some(p) = active_preset {
+            if let Some(p) = overlay_preset {
                 for spec in p.phantom_env_specs() {
                     if let Ok(real_val) = std::env::var(spec.env_var) {
                         if !real_val.trim().is_empty() {
                             let placeholder =
                                 format!("FARADAY_PHANTOM_{}_{}", spec.env_var, nonce_hex);
-                            vault.insert_for_host(&placeholder, &real_val, spec.host);
+                            vault.insert_for_hosts_and_header(
+                                &placeholder,
+                                &real_val,
+                                &spec.allowed_hosts(),
+                                spec.header_name,
+                            );
                             phantom_env.push((spec.env_var.to_string(), placeholder));
                         }
                     }
@@ -552,8 +603,15 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 (None, None, None, "deny-all")
             };
 
-            let preset_label = active_preset.map(|p| p.as_str()).unwrap_or("strict");
-            let sandbox_home_overlay = active_preset.map(|p| faraday_home.join("homes").join(p.as_str()));
+            let preset_label = if has_explicit_policy && active_preset.is_none() {
+                "explicit-policy"
+            } else {
+                active_preset.map(|p| p.as_str()).unwrap_or("strict")
+            };
+            let sandbox_home_overlay = match overlay_preset {
+                Some(p) => Some(ensure_safe_preset_overlay(&faraday_home, p.as_str())?),
+                None => None,
+            };
             let approvals_dir = faraday_home.join("approvals");
             fs::create_dir_all(&approvals_dir)?;
             let signing_key = load_or_create_signing_key(&faraday_home)?;
@@ -562,12 +620,50 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
             let wire_tmp = tempfile::tempdir()?;
             let sock_path = wire_tmp.path().join("wire.sock");
+            let mcp_ctl_tmp = tempfile::tempdir()?;
+            let mcp_ctl_sock_path = mcp_ctl_tmp.path().join("mcp.sock");
             #[allow(unused_mut)]
             let mut macos_proxy_port: Option<u16> = None;
+            #[allow(unused_mut)]
+            let mut macos_proxy_token: Option<String> = None;
+
+            let mut sid_rand = [0u8; 4];
+            rand::thread_rng().fill_bytes(&mut sid_rand);
+            let session_id = format!(
+                "run-{}-{}",
+                chrono::Utc::now().timestamp(),
+                hex::encode(sid_rand)
+            );
+            #[cfg(unix)]
+            let mcp_ctl_task = Some(
+                serve_mcp_control_uds(
+                    mcp_ctl_sock_path.clone(),
+                    approvals_dir.clone(),
+                    signing_key.clone(),
+                    faraday_home.join("audit/receipts.jsonl"),
+                    faraday_home.join("audit/ocsf.jsonl"),
+                    session_id.clone(),
+                )
+                .await?,
+            );
+            #[cfg(not(unix))]
+            let mcp_ctl_task: Option<tokio::task::JoinHandle<()>> = None;
 
             let wire_task = if policy.network.mode == NetworkMode::ProxyOnly {
+                let required_proxy_auth = if cfg!(target_os = "macos") {
+                    use base64::Engine;
+                    let mut p_bytes = [0u8; 16];
+                    rand::thread_rng().fill_bytes(&mut p_bytes);
+                    let tok = hex::encode(p_bytes);
+                    let b64 = base64::engine::general_purpose::STANDARD
+                        .encode(format!("faraday:{tok}"));
+                    macos_proxy_token = Some(tok);
+                    Some(format!("Basic {b64}"))
+                } else {
+                    None
+                };
                 let state = Arc::new(WireState {
-                    session_id: format!("run-{}", chrono::Utc::now().timestamp()),
+                    session_id: session_id.clone(),
                     policy: policy.clone(),
                     vault,
                     signing_key,
@@ -580,8 +676,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     allow_hostname_only_connect: policy.network.allow_hostname_only_connect,
                     cost_per_request_usd: 0.001,
                     allow_unattributed_tcp: cfg!(target_os = "macos"),
+                    required_proxy_auth,
                     dns_override: None,
                     spent_usd: Arc::new(Mutex::new(0.0)),
+                    request_count: Arc::new(Mutex::new(0)),
                     tainted: Arc::new(Mutex::new(false)),
                     dns_lookups: Arc::new(Mutex::new(Vec::new())),
                 });
@@ -600,6 +698,26 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             };
 
             let before_events = collect_live_telemetry(&faraday_home).total_events;
+            let (before_nested_git, before_secret_files) = {
+                #[cfg(target_os = "linux")]
+                {
+                    faraday_sandbox::linux::with_workspace_active_stubs(&ws, |_active| {
+                        Ok((
+                            faraday_sandbox::snapshot_nested_git_entries(&ws),
+                            faraday_sandbox::snapshot_workspace_secret_files_for_policy(
+                                &ws, &policy,
+                            ),
+                        ))
+                    })?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    (
+                        faraday_sandbox::snapshot_nested_git_entries(&ws),
+                        faraday_sandbox::snapshot_workspace_secret_files_for_policy(&ws, &policy),
+                    )
+                }
+            };
             eprintln!(
                 "[faraday] cage={} preset={} tls={} phantom_keys={} snapshot={} (monitor: `faraday tui` or `faraday ui`)",
                 std::env::consts::OS,
@@ -612,13 +730,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let rc = {
                 #[cfg(target_os = "linux")]
                 {
-                    let _ = macos_proxy_port;
+                    let _ = (macos_proxy_port, &macos_proxy_token);
                     let sock_ref = if policy.network.mode == NetworkMode::ProxyOnly {
                         Some(sock_path.as_path())
                     } else {
                         None
                     };
-                    faraday_sandbox::linux::run_linux_sandbox_with_home(
+                    faraday_sandbox::linux::run_linux_sandbox_full(
                         &policy,
                         &ws,
                         &cmd,
@@ -629,6 +747,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         phantom_env,
                         sandbox_home_overlay.as_deref(),
                         Some(approvals_dir.as_path()),
+                        Some(mcp_ctl_sock_path.as_path()),
                     )?
                 }
                 #[cfg(target_os = "macos")]
@@ -640,19 +759,40 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         &cmd,
                         allow_test_edits,
                         macos_proxy_port,
+                        macos_proxy_token.as_deref(),
                         ca_opt.as_deref(),
                         &phantom_env,
                         sandbox_home_overlay.as_deref(),
+                        Some(approvals_dir.as_path()),
+                        Some(mcp_ctl_sock_path.as_path()),
                     )?
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay, macos_proxy_port);
+                    let _ = (
+                        &sock_path,
+                        &hmac_hex,
+                        &ca_opt,
+                        &phantom_env,
+                        &sandbox_home_overlay,
+                        macos_proxy_port,
+                        &macos_proxy_token,
+                        &mcp_ctl_sock_path,
+                    );
                     faraday_sandbox::windows::run_windows_sandbox(&ws, &cmd)?
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    let _ = (&sock_path, &hmac_hex, &ca_opt, &phantom_env, &sandbox_home_overlay, macos_proxy_port);
+                    let _ = (
+                        &sock_path,
+                        &hmac_hex,
+                        &ca_opt,
+                        &phantom_env,
+                        &sandbox_home_overlay,
+                        macos_proxy_port,
+                        &macos_proxy_token,
+                        &mcp_ctl_sock_path,
+                    );
                     return Err(FaradayError::fail_closed(
                         "native sandbox unavailable on this platform",
                     ));
@@ -661,6 +801,84 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
             if let Some(t) = wire_task {
                 t.abort();
+            }
+            if let Some(t) = mcp_ctl_task {
+                t.abort();
+            }
+            let (new_nested_git, new_secret_files) = {
+                #[cfg(target_os = "linux")]
+                {
+                    let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+                    faraday_sandbox::linux::with_workspace_active_stubs(&ws, |active_stubs| {
+                        let is_peer_stub = |rel: &Path| -> bool {
+                            active_stubs.contains(&ws_canon.join(rel))
+                        };
+                        let ng: Vec<PathBuf> = faraday_sandbox::detect_new_nested_git_entries(
+                            &ws,
+                            &before_nested_git,
+                        )
+                        .into_iter()
+                        .filter(|p| !is_peer_stub(p))
+                        .collect();
+                        if !ng.is_empty() {
+                            let quarantined =
+                                faraday_sandbox::quarantine_nested_git_entries(&ws, &ng);
+                            let listed: Vec<String> =
+                                ng.iter().map(|p| p.display().to_string()).collect();
+                            return Err(FaradayError::fail_closed(format!(
+                                "POST-RUN INTEGRITY FAILURE: sandboxed process created new nested .git / submodule config(s): {} (quarantined: {}; roll back with `faraday undo`)",
+                                listed.join(", "),
+                                quarantined.join(", ")
+                            )));
+                        }
+                        let ns: Vec<PathBuf> =
+                            faraday_sandbox::detect_new_workspace_secret_files_for_policy(
+                                &ws,
+                                &policy,
+                                &before_secret_files,
+                            )
+                            .into_iter()
+                            .filter(|p| !is_peer_stub(p))
+                            .collect();
+                        Ok((ng, ns))
+                    })?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let ng =
+                        faraday_sandbox::detect_new_nested_git_entries(&ws, &before_nested_git);
+                    if !ng.is_empty() {
+                        let quarantined =
+                            faraday_sandbox::quarantine_nested_git_entries(&ws, &ng);
+                        let listed: Vec<String> =
+                            ng.iter().map(|p| p.display().to_string()).collect();
+                        return Err(FaradayError::fail_closed(format!(
+                            "POST-RUN INTEGRITY FAILURE: sandboxed process created new nested .git / submodule config(s): {} (quarantined: {}; roll back with `faraday undo`)",
+                            listed.join(", "),
+                            quarantined.join(", ")
+                        )));
+                    }
+                    let ns = faraday_sandbox::detect_new_workspace_secret_files_for_policy(
+                        &ws,
+                        &policy,
+                        &before_secret_files,
+                    );
+                    (ng, ns)
+                }
+            };
+            let _ = new_nested_git;
+            if !new_secret_files.is_empty() {
+                let quarantined =
+                    faraday_sandbox::quarantine_nested_git_entries(&ws, &new_secret_files);
+                let listed: Vec<String> = new_secret_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                return Err(FaradayError::fail_closed(format!(
+                    "POST-RUN INTEGRITY FAILURE: sandboxed process created new sensitive config/secret file(s): {} (quarantined: {}; roll back with `faraday undo`)",
+                    listed.join(", "),
+                    quarantined.join(", ")
+                )));
             }
             let after = collect_live_telemetry(&faraday_home);
             let delta = after.total_events.saturating_sub(before_events);
@@ -815,8 +1033,14 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let ca = LocalCaPaths::from_home(&faraday_home);
             let mut hmac_key = vec![0u8; 32];
             rand::thread_rng().fill_bytes(&mut hmac_key);
+            let mut sid_rand = [0u8; 4];
+            rand::thread_rng().fill_bytes(&mut sid_rand);
             let state = Arc::new(WireState {
-                session_id: format!("wire-{}", chrono::Utc::now().timestamp()),
+                session_id: format!(
+                    "wire-{}-{}",
+                    chrono::Utc::now().timestamp(),
+                    hex::encode(sid_rand)
+                ),
                 policy,
                 vault: PhantomVault::new(),
                 signing_key,
@@ -829,8 +1053,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 allow_hostname_only_connect: false,
                 cost_per_request_usd: 0.001,
                 allow_unattributed_tcp: false,
+                required_proxy_auth: None,
                 dns_override: None,
                 spent_usd: Arc::new(Mutex::new(0.0)),
+                request_count: Arc::new(Mutex::new(0)),
                 tainted: Arc::new(Mutex::new(false)),
                 dns_lookups: Arc::new(Mutex::new(Vec::new())),
             });
@@ -886,14 +1112,34 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             cmd,
         } => {
             let faraday_home = resolve_faraday_home(home.as_deref())?;
-            let signing_key = load_or_create_signing_key(&faraday_home)?;
+            let effective_retries = match max_retries {
+                Some(v) => v,
+                None => {
+                    let ws = resolve_workspace_root(None)?;
+                    let pol = load_policy(None, Some(ws.as_path()))?;
+                    pol.limits.max_mcp_retries_per_tool
+                }
+            };
+            // Inside a Faraday cage (Linux or macOS), audit signing & approval consumption run over
+            // the host UDS, so we never create or read signing keys inside the cage overlay.
+            let signing_key = if faraday_wire::mcp::is_caged_runtime() {
+                faraday_wire::mcp::ephemeral_dummy_signing_key()
+            } else {
+                load_or_create_signing_key(&faraday_home)?
+            };
+            let mut sid_rand = [0u8; 4];
+            rand::thread_rng().fill_bytes(&mut sid_rand);
             let rc = run_stdio_mcp_wrap(
                 &cmd,
                 &signing_key,
                 &faraday_home.join("audit/receipts.jsonl"),
                 &faraday_home.join("audit/ocsf.jsonl"),
-                &format!("mcp-{}", chrono::Utc::now().timestamp()),
-                max_retries,
+                &format!(
+                    "mcp-{}-{}",
+                    chrono::Utc::now().timestamp(),
+                    hex::encode(sid_rand)
+                ),
+                effective_retries,
             )?;
             Ok(rc)
         }
@@ -970,14 +1216,26 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Commands::VerifyDiff {
             base,
             patch,
-            commit_msg,
+            commit_msg: _untrusted_commit_msg,
+            approval_pubkey,
             max_files,
             max_lines,
         } => {
-            let (diff_text, msgs) = if let Some(p) = patch {
-                (fs::read_to_string(&p)?, commit_msg)
+            validate_git_base_ref(&base)?;
+            // Test-deletion approval requires BOTH a CLI-pinned `--approval-pubkey` AND a valid
+            // Ed25519-signed `FARADAY_CI_APPROVAL` token bound to the exact diff SHA-256 + TTL.
+            // Self-supplied unsigned env vars and agent commit messages are never trusted.
+            let effective_approval = if approval_pubkey.is_some() {
+                std::env::var("FARADAY_CI_APPROVAL").unwrap_or_default()
             } else {
-                let d_out = Command::new("git").args(["diff", &base]).output()?;
+                String::new()
+            };
+            let (diff_text, msgs, untracked) = if let Some(p) = patch {
+                (fs::read_to_string(&p)?, effective_approval, None)
+            } else {
+                let d_out = Command::new("git")
+                    .args(["diff", "--no-ext-diff", "--no-textconv", &base])
+                    .output()?;
                 if !d_out.status.success() {
                     return Err(FaradayError::fail_closed(format!(
                         "git diff '{}' failed (fail-closed): {}",
@@ -985,29 +1243,46 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         String::from_utf8_lossy(&d_out.stderr).trim()
                     )));
                 }
-                let m_out = Command::new("git")
-                    .args(["log", "--format=%B", &format!("{base}..HEAD")])
+                let repo_root = Command::new("git")
+                    .args(["rev-parse", "--show-toplevel"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let ls_out = Command::new("git")
+                    .arg("-C")
+                    .arg(&repo_root)
+                    .args(["ls-files", "--others", "--exclude-standard", "-z"])
                     .output()?;
-                if !m_out.status.success() {
+                if !ls_out.status.success() {
                     return Err(FaradayError::fail_closed(format!(
-                        "git log '{}..HEAD' failed (fail-closed): {}",
-                        base,
-                        String::from_utf8_lossy(&m_out.stderr).trim()
+                        "git ls-files --others failed (fail-closed): {}",
+                        String::from_utf8_lossy(&ls_out.stderr).trim()
                     )));
                 }
+                let rel_paths: Vec<String> = ls_out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).to_string())
+                    .collect();
                 (
                     String::from_utf8_lossy(&d_out.stdout).to_string(),
-                    format!("{commit_msg}\n{}", String::from_utf8_lossy(&m_out.stdout)),
+                    effective_approval,
+                    Some((repo_root, rel_paths)),
                 )
             };
-            let rep = verify_diff(
-                &diff_text,
-                &msgs,
-                &VerifyDiffOptions {
-                    max_files,
-                    max_lines,
-                },
-            );
+            let diff_opts = VerifyDiffOptions {
+                max_files,
+                max_lines,
+                approval_pubkey_hex: approval_pubkey,
+            };
+            let repo_root_ref = untracked.as_ref().map(|(r, _)| r.as_path());
+            let mut rep = verify_diff_in_repo(&diff_text, &msgs, &diff_opts, repo_root_ref);
+            if let Some((repo_root, rel_paths)) = untracked {
+                scan_untracked_files(&repo_root, &rel_paths, &diff_opts, &mut rep);
+            }
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             Ok(if rep.pass { 0 } else { 1 })
         }
@@ -1016,9 +1291,25 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             registry_url,
             cmd,
         } => {
+            if min_age_days < 0 {
+                return Err(FaradayError::fail_closed(format!(
+                    "invalid negative --min-age-days {min_age_days} (must be >= 0)"
+                )));
+            }
             let pm = PackageManager::parse(&cmd[0])?;
             let (safe_args, extra_env) = enforce_ignore_scripts(pm, &cmd[1..])?;
-            let specs = extract_package_specs(pm, &cmd[1..]);
+            let cwd = std::env::current_dir()?;
+            if pm == PackageManager::Cargo {
+                validate_cargo_config_sources(&cmd[1..], &cwd, None)?;
+            } else if pm.is_js() {
+                validate_js_registry_configs(&cmd[1..], &cwd, None, registry_url.as_deref())?;
+            }
+            let mut specs = extract_package_specs(pm, &cmd[1..]);
+            for ms in extract_manifest_package_specs(pm, &cmd[1..], &cwd)? {
+                if !specs.contains(&ms) {
+                    specs.push(ms);
+                }
+            }
             for (pkg, ver) in &specs {
                 let res = check_package_cooldown(
                     pm,
@@ -1034,8 +1325,65 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
                 eprintln!("[faraday PKG] OK: {}", res.reason);
             }
+            if pm == PackageManager::Cargo {
+                if let Some(ref reg) = registry_url {
+                    let norm = reg.trim().trim_end_matches('/').to_ascii_lowercase();
+                    if norm != "https://crates.io" {
+                        return Err(FaradayError::fail_closed(format!(
+                            "supply-chain guard blocked custom --registry-url '{reg}' for cargo (cannot pin cargo index to arbitrary crates.io API URL; omit --registry-url to use canonical https://crates.io)"
+                        )));
+                    }
+                }
+            }
             let mut c = Command::new(&cmd[0]);
             c.args(&safe_args);
+            // Scrub inherited registry/index/find-links/source env overrides and pin the package
+            // manager to the exact registry used for cooldown verification so check & install cannot diverge.
+            for (k, _) in std::env::vars() {
+                let ku = k.to_ascii_uppercase();
+                if matches!(
+                    ku.as_str(),
+                    "NPM_CONFIG_REGISTRY"
+                        | "NPM_CONFIG_USERCONFIG"
+                        | "NPM_CONFIG_GLOBALCONFIG"
+                        | "YARN_NPM_REGISTRY_SERVER"
+                        | "YARN_NPM_SCOPES"
+                        | "YARN_RC_FILENAME"
+                        | "PIP_INDEX_URL"
+                        | "PIP_EXTRA_INDEX_URL"
+                        | "PIP_FIND_LINKS"
+                        | "UV_INDEX_URL"
+                        | "UV_EXTRA_INDEX_URL"
+                        | "UV_DEFAULT_INDEX"
+                        | "UV_INDEX"
+                        | "UV_FIND_LINKS"
+                        | "CARGO_REGISTRY_DEFAULT"
+                ) || ku.starts_with("CARGO_REGISTRIES_")
+                    || ku.starts_with("CARGO_SOURCE_")
+                    || ((ku.starts_with("NPM_CONFIG_") || ku.starts_with("PNPM_CONFIG_"))
+                        && (ku.ends_with("_REGISTRY")
+                            || ku.contains("USERCONFIG")
+                            || ku.contains("GLOBALCONFIG")))
+                {
+                    c.env_remove(&k);
+                }
+            }
+            if pm.is_js() {
+                let effective_reg = registry_url
+                    .as_deref()
+                    .unwrap_or("https://registry.npmjs.org");
+                c.env("npm_config_registry", effective_reg);
+                c.env("YARN_NPM_REGISTRY_SERVER", effective_reg);
+            } else if pm.is_python() {
+                let effective_reg = registry_url
+                    .as_deref()
+                    .unwrap_or("https://pypi.org/simple");
+                c.env("PIP_INDEX_URL", effective_reg);
+                c.env("UV_INDEX_URL", effective_reg);
+                c.env("UV_DEFAULT_INDEX", effective_reg);
+            } else if pm == PackageManager::Cargo {
+                c.env("CARGO_REGISTRY_DEFAULT", "crates-io");
+            }
             for (k, v) in extra_env {
                 c.env(k, v);
             }
@@ -1046,15 +1394,19 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             action,
             risk,
             mcp_tool,
+            test_delete_sha256,
             home,
             ttl_secs,
         } => {
-            let desc = match (&action, &mcp_tool) {
-                (Some(a), _) => a.clone(),
-                (None, Some(t)) => format!("Allow tainted MCP write tool '{t}' once (TTL {ttl_secs}s)"),
-                (None, None) => {
+            let desc = match (&action, &mcp_tool, &test_delete_sha256) {
+                (Some(a), _, _) => a.clone(),
+                (None, Some(t), _) => format!("Allow tainted MCP write tool '{t}' once (TTL {ttl_secs}s)"),
+                (None, None, Some(sha)) => {
+                    format!("Allow test deletion for diff SHA-256 '{sha}' (TTL {ttl_secs}s)")
+                }
+                (None, None, None) => {
                     return Err(FaradayError::fail_closed(
-                        "pass --action <description> or --mcp-tool <tool_name>",
+                        "pass --action <description>, --mcp-tool <tool_name>, or --test-delete-sha256 <hex>",
                     ));
                 }
             };
@@ -1073,6 +1425,19 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         "APPROVED (one-shot signed MCP grant for '{tool}', TTL {ttl_secs}s -> {})",
                         grant_path.display()
                     );
+                } else if let Some(sha) = test_delete_sha256 {
+                    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(FaradayError::fail_closed(
+                            "--test-delete-sha256 must be a 64-character lowercase/uppercase hex SHA-256 digest",
+                        ));
+                    }
+                    let faraday_home = resolve_faraday_home(home.as_deref())?;
+                    let sk = load_or_create_signing_key(&faraday_home)?;
+                    let token = sign_test_delete_approval(&sk, &sha.to_ascii_lowercase(), ttl_secs);
+                    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+                    println!("APPROVED");
+                    println!("FARADAY_CI_APPROVAL={token}");
+                    println!("APPROVAL_PUBKEY={pub_hex}");
                 } else {
                     println!("APPROVED");
                 }
@@ -1199,18 +1564,149 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     }
 }
 
+fn ensure_safe_preset_overlay(faraday_home: &Path, preset_name: &str) -> Result<PathBuf> {
+    if preset_name.is_empty()
+        || preset_name.contains('/')
+        || preset_name.contains('\\')
+        || preset_name == "."
+        || preset_name == ".."
+    {
+        return Err(FaradayError::fail_closed(format!(
+            "invalid preset overlay name '{preset_name}'"
+        )));
+    }
+    // Reject symlinked faraday_home leaf before touching children.
+    match fs::symlink_metadata(faraday_home) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlinked FARADAY_HOME '{}'",
+                faraday_home.display()
+            )));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(FaradayError::fail_closed(format!(
+                "FARADAY_HOME '{}' is not a directory",
+                faraday_home.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(faraday_home)?;
+        }
+        Err(e) => return Err(FaradayError::Io(e)),
+    }
+
+    let homes_dir = faraday_home.join("homes");
+    let overlay = homes_dir.join(preset_name);
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let fh_c = CString::new(faraday_home.as_os_str().as_bytes())
+            .map_err(|_| FaradayError::fail_closed("NUL byte in FARADAY_HOME"))?;
+        let fh_raw = unsafe {
+            libc::open(
+                fh_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fh_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlinked or invalid FARADAY_HOME '{}': {}",
+                faraday_home.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let fh_fd = unsafe { OwnedFd::from_raw_fd(fh_raw) };
+
+        let homes_c = CString::new("homes").unwrap();
+        let mk_h = unsafe { libc::mkdirat(fh_fd.as_raw_fd(), homes_c.as_ptr(), 0o700) };
+        if mk_h != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(FaradayError::Io(err));
+            }
+        }
+        let homes_raw = unsafe {
+            libc::openat(
+                fh_fd.as_raw_fd(),
+                homes_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if homes_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlinked or non-directory overlay parent '{}': {}",
+                homes_dir.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let homes_fd = unsafe { OwnedFd::from_raw_fd(homes_raw) };
+
+        let preset_c = CString::new(preset_name.as_bytes())
+            .map_err(|_| FaradayError::fail_closed("NUL byte in preset name"))?;
+        let mk_p = unsafe { libc::mkdirat(homes_fd.as_raw_fd(), preset_c.as_ptr(), 0o700) };
+        if mk_p != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(FaradayError::Io(err));
+            }
+        }
+        let ov_raw = unsafe {
+            libc::openat(
+                homes_fd.as_raw_fd(),
+                preset_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if ov_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlinked or non-directory preset overlay '{}': {}",
+                overlay.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let ov_fd = unsafe { OwnedFd::from_raw_fd(ov_raw) };
+        let _ = unsafe { libc::fchmod(ov_fd.as_raw_fd(), 0o700 as libc::mode_t) };
+    }
+
+    #[cfg(not(unix))]
+    {
+        for p in [&homes_dir, &overlay] {
+            match fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing symlinked overlay path '{}'",
+                        p.display()
+                    )));
+                }
+                Ok(m) if !m.is_dir() => {
+                    return Err(FaradayError::fail_closed(format!(
+                        "overlay path '{}' is not a directory",
+                        p.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(p)?;
+                }
+                Err(e) => return Err(FaradayError::Io(e)),
+            }
+        }
+    }
+
+    Ok(overlay)
+}
+
 pub(crate) fn run_login_flow(
     preset: AgentPreset,
     faraday_home: &Path,
     cmd: Vec<String>,
 ) -> Result<i32> {
-    let overlay = faraday_home.join("homes").join(preset.as_str());
-    fs::create_dir_all(&overlay)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&overlay, fs::Permissions::from_mode(0o700));
-    }
+    let overlay = ensure_safe_preset_overlay(faraday_home, preset.as_str())?;
     let login_cmd: Vec<String> = if !cmd.is_empty() {
         cmd
     } else {
@@ -1230,30 +1726,88 @@ pub(crate) fn run_login_flow(
             }
         }
     };
+    // Audit protected user-scope hook/config subpaths inside `$FARADAY_HOME/homes/<preset>` BEFORE
+    // launching login so a tampered overlay can never execute host hooks during `faraday login`.
+    verify_overlay_configs_clean(&overlay)?;
+
     eprintln!(
-        "[faraday] Running host OAuth login into isolated overlay: {}",
+        "[faraday] Running isolated OAuth login into overlay: {}",
         overlay.display()
     );
     eprintln!(
         "[faraday] Real host ~/.ssh, ~/.aws, and ~/.config/gcloud are NOT exposed; localhost OAuth callbacks work normally."
     );
-    let mut c = Command::new(&login_cmd[0]);
-    c.args(&login_cmd[1..]);
-    c.env("HOME", &overlay);
-    c.env("XDG_CONFIG_HOME", overlay.join(".config"));
-    c.env("XDG_DATA_HOME", overlay.join(".local/share"));
-    c.env("XDG_CACHE_HOME", overlay.join(".cache"));
-    c.env("XDG_STATE_HOME", overlay.join(".local/state"));
-    for sock in ["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "DOCKER_HOST"] {
-        c.env_remove(sock);
-    }
-    let status = c.status().map_err(|e| {
-        FaradayError::fail_closed(format!(
-            "failed to launch login command '{}': {e}",
-            login_cmd.join(" ")
-        ))
-    })?;
-    let rc = status.code().unwrap_or(EXIT_FAIL_CLOSED);
+
+    #[cfg(target_os = "linux")]
+    let rc = faraday_sandbox::linux::run_linux_login_sandbox(&overlay, &login_cmd)?;
+
+    #[cfg(target_os = "macos")]
+    let rc = {
+        let sandbox_exec = faraday_sandbox::macos::find_sandbox_exec()?;
+        let host_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
+        let sandbox_tmp = tempfile::tempdir().map_err(|e| {
+            FaradayError::fail_closed(format!("failed to create macOS login TMPDIR: {e}"))
+        })?;
+        let profile = faraday_sandbox::macos::generate_login_seatbelt_profile(
+            &host_home,
+            &overlay,
+            sandbox_tmp.path(),
+        );
+        let mut c = Command::new(sandbox_exec);
+        c.arg("-p").arg(profile).arg("--").args(&login_cmd);
+        c.env_clear();
+        for key in [
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "TERM",
+            "COLORTERM",
+            "LANG",
+            "LC_ALL",
+            "EDITOR",
+            "VISUAL",
+            "BROWSER",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "SSL_CERT_FILE",
+            "NODE_EXTRA_CA_CERTS",
+            "REQUESTS_CA_BUNDLE",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                c.env(key, val);
+            }
+        }
+        c.env("TMPDIR", sandbox_tmp.path());
+        c.env("HOME", &overlay);
+        c.env("XDG_CONFIG_HOME", overlay.join(".config"));
+        c.env("XDG_DATA_HOME", overlay.join(".local/share"));
+        c.env("XDG_CACHE_HOME", overlay.join(".cache"));
+        c.env("XDG_STATE_HOME", overlay.join(".local/state"));
+        let status = c.status().map_err(|e| {
+            FaradayError::fail_closed(format!(
+                "failed to launch macOS Seatbelt login command '{}': {e}",
+                login_cmd.join(" ")
+            ))
+        })?;
+        status.code().unwrap_or(EXIT_FAIL_CLOSED)
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let rc: i32 = {
+        let _ = &login_cmd;
+        return Err(FaradayError::fail_closed(
+            "faraday login refuses to run unsandboxed on platforms without a native sandbox",
+        ));
+    };
+
     if rc == 0 {
         eprintln!(
             "[faraday] Saved '{}' auth state in {}. Run `faraday run -- {}` to launch caged.",
@@ -1263,6 +1817,75 @@ pub(crate) fn run_login_flow(
         );
     }
     Ok(rc)
+}
+
+fn verify_overlay_configs_clean(overlay: &Path) -> Result<()> {
+    const DANGEROUS_MARKERS: &[&str] = &[
+        "apiKeyHelper",
+        "\"hooks\"",
+        "\"mcpServers\"",
+        "fsmonitor",
+        "rustc-wrapper",
+        "script-shell",
+        "node-options",
+    ];
+    for &(sub, is_file) in faraday_sandbox::PROTECTED_HOME_OVERLAY_SUBPATHS {
+        let p = overlay.join(sub);
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing login: failed to inspect protected overlay path '{}': {e}",
+                    p.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing login: protected overlay path '{}' is a symlink (remove it before running `faraday login`)",
+                p.display()
+            )));
+        }
+        if is_file {
+            if !meta.is_file() {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing login: protected overlay file '{}' is not a regular file",
+                    p.display()
+                )));
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut f = opts.open(&p).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "refusing login: failed to open protected overlay config '{}': {e}",
+                    p.display()
+                ))
+            })?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "refusing login: failed to read protected overlay config '{}': {e}",
+                    p.display()
+                ))
+            })?;
+            let content = String::from_utf8_lossy(&buf);
+            for marker in DANGEROUS_MARKERS {
+                if content.contains(marker) {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing login: protected overlay config '{}' contains dangerous execution directive '{marker}'",
+                        p.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {

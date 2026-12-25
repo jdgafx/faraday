@@ -20,7 +20,7 @@ flowchart LR
 
 ## One-Command Install (Auto-Installs Runtime Deps + Detects Agents)
 
-**Linux / macOS / WSL2** (downloads static release binary, verifies `SHA256SUMS.txt`, installs `bubblewrap` on Linux + scoped `/etc/apparmor.d/faraday-bwrap` on Ubuntu 24.04+ without touching global sysctls, runs `faraday doctor` + 12-point `faraday selftest`, scans installed coding agents, and offers interactive `faraday setup`):
+**Linux / macOS / WSL2** (downloads static release binary, verifies `SHA256SUMS.txt`, installs `bubblewrap` on Linux — pass `--configure-apparmor` on Ubuntu 24.04+ to install root-owned `/usr/local/bin/faraday` + opt-in scoped `/etc/apparmor.d/faraday` without touching global sysctls — runs `faraday doctor` + 12-point `faraday selftest`, scans installed coding agents, and offers interactive `faraday setup`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jdgafx/faraday/main/install.sh | sh
@@ -96,7 +96,7 @@ cd faraday && cargo build --release
 ### Terminal Console (`faraday tui --render-once`)
 
 ```text
- FARADAY v0.1.0 │  1 Overview   2 Audit   3 Policy   4 MDM (9)   5 Selftest
+ FARADAY v0.1.7 │  1 Overview   2 Audit   3 Policy   4 MDM (9)   5 Selftest
  LIVE home: /tmp/faraday-demo  00:01:41 UTC  Ed25519 3/3 OK
 ┌ KERNEL SANDBOX ─────────────────────┐┌ WIRE / TLS DLP ───────────────────┐┌ AUDIT INTEGRITY ───────────────────┐
 │linux-bwrap-landlock-seccomp (LL ABI ││HOSTNAME-ONLY                      ││3/3 VALID                           │
@@ -133,7 +133,7 @@ cd faraday && cargo build --release
 | --- | --- |
 | `faraday-core` | Strict `faraday.yaml` v1 schema (`deny_unknown_fields`), `EXIT_FAIL_CLOSED = 103`, Ed25519 receipts, OCSF v1.3 + Honeycomb OTLP JSON |
 | `faraday-sandbox` | Outer-process containment: Linux `bwrap` + mount-ns RO/`0000` masks + Landlock + `seccomp-bpf` (arch + x32 check); macOS Seatbelt deny-last profile (`(deny lsopen)`); Windows WSL2 / OpenShell MXC / Hyper-V / Docker `sbx >= v0.55.0` CVE gate; root-optional 3-UID `nftables` generator; CoW `diff`/`undo` snapshots; zero-alias `PATH` shims (`omp --no-extensions`) |
-| `faraday-wire` | Localhost HTTP/HTTPS/WS proxy with HMAC peer-PID attribution, 74-pattern pre-DNS outbound DLP (raw, URL, Base64, hex, split-chunk), SSRF & DNS-rebinding defense (blocking loopback, RFC1918, `0.0.0.0/8`, NAT64/6to4/Teredo, `169.254.169.254`), phantom token vault, opt-in local Root CA TLS inspection, `stdio` MCP firewall (SHA-256 rug-pull lock, 6-pass sanitizer, Lethal-Trifecta taint-on-origin gate) |
+| `faraday-wire` | Localhost HTTP/HTTPS proxy with HMAC peer-PID attribution, 74-pattern pre-DNS outbound DLP (raw, URL, Base64, hex, split-chunk), SSRF & DNS-rebinding defense (blocking loopback, RFC1918, `0.0.0.0/8`, NAT64/6to4/Teredo, `169.254.169.254`), phantom token vault, opt-in local Root CA TLS inspection, `stdio` MCP firewall (SHA-256 rug-pull lock, 6-pass sanitizer, Lethal-Trifecta taint-on-origin gate) |
 | `faraday-hooks` | Sub-millisecond pre-exec destructive command & inline-script/heredoc guard, `PostToolUse` DLP redactor, harness adapters (Agent Plugins 1.1.0 / Antigravity, Claude / Cursor, Oh My Pi), duplicate-hook detector, and MDM exporter for all 9 coding agents |
 | `faraday-ci` | `verify-diff` anti-reward-hacking CI gate, `pkg` `--ignore-scripts` + 7-day supply-chain cooldown wrapper, and `/dev/tty` human approval gate |
 

@@ -18,12 +18,20 @@ jobs:
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
 
-      - name: Install bubblewrap & enable unprivileged userns on Ubuntu runner
+      - name: Install bubblewrap, cross-compiler & enable unprivileged userns on Ubuntu runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap python3
+          sudo apt-get install -y bubblewrap python3 musl-tools gcc-aarch64-linux-gnu
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Cross-check aarch64-unknown-linux-musl target
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
+        run: cargo check --locked --target aarch64-unknown-linux-musl
 
       - name: Build release binary
         run: cargo build --release

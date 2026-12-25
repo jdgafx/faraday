@@ -1,4 +1,5 @@
 pub mod dlp;
+pub mod inflate;
 pub mod mcp;
 pub mod proxy;
 pub mod sanitizer;
@@ -10,6 +11,8 @@ pub use dlp::{
     contains_secret, redact_outbound_payload, rule_count, scan_outbound_payload, DlpMatch,
     DlpReport,
 };
+#[cfg(unix)]
+pub use mcp::serve_mcp_control_uds;
 pub use mcp::{
     check_http_mcp_endpoint, rewrite_mcp_config, run_stdio_mcp_wrap, write_mcp_approval_grant,
     McpFirewallState,

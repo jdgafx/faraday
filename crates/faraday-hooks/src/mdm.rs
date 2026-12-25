@@ -14,13 +14,171 @@ pub struct MdmExportReport {
 }
 
 fn write_file(base: &Path, rel: &str, content: &str, files: &mut Vec<String>) -> Result<PathBuf> {
-    let full = base.join(rel);
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| FaradayError::fail_closed(format!("failed to create '{}': {e}", parent.display())))?;
+    let rel_path = Path::new(rel);
+    let mut comps = Vec::new();
+    for c in rel_path.components() {
+        match c {
+            std::path::Component::Normal(name) => comps.push(name),
+            _ => {
+                return Err(FaradayError::fail_closed(format!(
+                    "MDM export rejected non-normal relative path '{rel}'"
+                )));
+            }
+        }
     }
-    fs::write(&full, content)
-        .map_err(|e| FaradayError::fail_closed(format!("failed to write '{}': {e}", full.display())))?;
+    if comps.is_empty() {
+        return Err(FaradayError::fail_closed("MDM export rejected empty relative path"));
+    }
+
+    // Reject a symlinked base directory (or create base if missing).
+    match fs::symlink_metadata(base) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(FaradayError::fail_closed(format!(
+                "MDM export refused to follow symlinked output directory '{}'",
+                base.display()
+            )));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(FaradayError::fail_closed(format!(
+                "MDM export output path '{}' is not a directory",
+                base.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(base).map_err(|err| {
+                FaradayError::fail_closed(format!("failed to create '{}': {err}", base.display()))
+            })?;
+        }
+        Err(e) => {
+            return Err(FaradayError::fail_closed(format!(
+                "failed to inspect '{}': {e}",
+                base.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let base_c = CString::new(base.as_os_str().as_bytes()).map_err(|_| {
+            FaradayError::fail_closed(format!("invalid NUL byte in '{}'", base.display()))
+        })?;
+        let base_raw = unsafe {
+            libc::open(
+                base_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if base_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "MDM export failed to safely open '{}' (refusing symlinks): {}",
+                base.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(base_raw) };
+
+        for dir_comp in &comps[..comps.len() - 1] {
+            let c_name = CString::new(dir_comp.as_bytes()).map_err(|_| {
+                FaradayError::fail_closed(format!("invalid NUL byte in MDM path '{rel}'"))
+            })?;
+            let mk = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
+            if mk != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(FaradayError::fail_closed(format!(
+                        "failed to create directory component '{}' under '{}': {err}",
+                        dir_comp.to_string_lossy(),
+                        base.display()
+                    )));
+                }
+            }
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err(FaradayError::fail_closed(format!(
+                    "MDM export refused symlink or non-directory '{}' under '{}': {}",
+                    dir_comp.to_string_lossy(),
+                    base.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let file_comp = comps.last().unwrap();
+        let c_file = CString::new(file_comp.as_bytes()).map_err(|_| {
+            FaradayError::fail_closed(format!("invalid NUL byte in MDM path '{rel}'"))
+        })?;
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_file.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if file_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "MDM export refused symlink or failed to open '{rel}' under '{}': {}",
+                base.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut file = unsafe { fs::File::from_raw_fd(file_raw) };
+        file.write_all(content.as_bytes()).map_err(|e| {
+            FaradayError::fail_closed(format!("failed to write '{rel}': {e}"))
+        })?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur = base.to_path_buf();
+        for dir_comp in &comps[..comps.len() - 1] {
+            cur.push(dir_comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(FaradayError::fail_closed(format!(
+                        "MDM export refused symlinked directory '{}'",
+                        cur.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|err| {
+                        FaradayError::fail_closed(format!("failed to create '{}': {err}", cur.display()))
+                    })?;
+                }
+                Err(e) => {
+                    return Err(FaradayError::fail_closed(format!("failed to inspect '{}': {e}", cur.display())));
+                }
+            }
+        }
+        let target = cur.join(comps.last().unwrap());
+        if let Ok(m) = fs::symlink_metadata(&target) {
+            if m.file_type().is_symlink() {
+                return Err(FaradayError::fail_closed(format!(
+                    "MDM export refused symlinked target '{}'",
+                    target.display()
+                )));
+            }
+        }
+        fs::write(&target, content).map_err(|e| {
+            FaradayError::fail_closed(format!("failed to write '{}': {e}", target.display()))
+        })?;
+    }
+
+    let full = base.join(rel);
     files.push(rel.to_string());
     Ok(full)
 }
@@ -78,8 +236,7 @@ pub fn export_mdm_bundle(out_dir: &Path, policy: &Policy, faraday_bin: &Path) ->
         &serde_json::to_string_pretty(&claude_settings).unwrap(),
         &mut files,
     )?;
-    let claude_plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    let claude_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -94,12 +251,11 @@ pub fn export_mdm_bundle(out_dir: &Path, policy: &Policy, faraday_bin: &Path) ->
   <key>forceRemoteSettingsRefresh</key><true/>
 </dict>
 </plist>
-"#
-    );
+"#;
     write_file(
         out_dir,
         "claude-code/com.anthropic.claudecode.mobileconfig",
-        &claude_plist,
+        claude_plist,
         &mut files,
     )?;
     let claude_reg = r#"Windows Registry Editor Version 5.00
@@ -563,6 +719,32 @@ mod tests {
             "onFailure",
         ] {
             assert!(claude.contains(key), "missing key in Claude MDM: {key}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let trap = tempfile::tempdir().unwrap();
+            // Symlinked subdirectory must be rejected fail-closed!
+            symlink(outside.path(), trap.path().join("claude-code")).unwrap();
+            assert!(
+                export_mdm_bundle(trap.path(), &Policy::default(), Path::new("faraday")).is_err()
+            );
+            assert!(!outside.path().join("managed-settings.json").exists());
+
+            // Symlinked target file must be rejected fail-closed!
+            let trap2 = tempfile::tempdir().unwrap();
+            fs::create_dir_all(trap2.path().join("claude-code")).unwrap();
+            symlink(
+                outside.path().join("escaped.json"),
+                trap2.path().join("claude-code/managed-settings.json"),
+            )
+            .unwrap();
+            assert!(
+                export_mdm_bundle(trap2.path(), &Policy::default(), Path::new("faraday")).is_err()
+            );
+            assert!(!outside.path().join("escaped.json").exists());
         }
     }
 }

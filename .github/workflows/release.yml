@@ -61,31 +61,44 @@ jobs:
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="${INPUT_TAG}"
           fi
-          STAGE="dist/faraday-${TAG}-${{ matrix.target }}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$'; then
+            echo "invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          STAGE="dist/faraday-${TAG}-${MATRIX_TARGET}"
           mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/faraday" "$STAGE/faraday"
+          cp "target/${MATRIX_TARGET}/release/faraday" "$STAGE/faraday"
           strip "$STAGE/faraday" || true
           cp LICENSE README.md THREAT_MODEL.md "$STAGE/"
-          tar -C dist -czf "dist/faraday-${TAG}-${{ matrix.target }}.tar.gz" "faraday-${TAG}-${{ matrix.target }}"
+          tar -C dist -czf "dist/faraday-${TAG}-${MATRIX_TARGET}.tar.gz" "faraday-${TAG}-${MATRIX_TARGET}"
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
-            $tag = "${{ github.event.inputs.tag }}"
+            $tag = $env:INPUT_TAG
           }
-          $stage = "dist/faraday-$tag-${{ matrix.target }}"
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$') {
+            throw "Invalid release tag: $tag"
+          }
+          $stage = "dist/faraday-$tag-$($env:MATRIX_TARGET)"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/faraday.exe" "$stage/faraday.exe"
+          Copy-Item "target/$($env:MATRIX_TARGET)/release/faraday.exe" "$stage/faraday.exe"
           Copy-Item LICENSE, README.md, THREAT_MODEL.md $stage
-          Compress-Archive -Path $stage -DestinationPath "dist/faraday-$tag-${{ matrix.target }}.zip"
+          Compress-Archive -Path $stage -DestinationPath "dist/faraday-$tag-$($env:MATRIX_TARGET).zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -105,10 +118,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: artifacts
+      - name: Include install.sh and generate SHA256SUMS.txt
         run: |
-          sha256sum faraday-* > SHA256SUMS.txt
+          cp install.sh artifacts/install.sh
+          cd artifacts
+          sha256sum faraday-* install.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish Release
@@ -119,6 +133,7 @@ jobs:
           files: |
             artifacts/faraday-*.tar.gz
             artifacts/faraday-*.zip
+            artifacts/install.sh
             artifacts/SHA256SUMS.txt
 
   verify-installer:
@@ -128,11 +143,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run install.sh against published GitHub Release
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="${INPUT_TAG}"
           fi
-          sh ./install.sh --yes --version "$TAG"
-          "$HOME/.local/bin/faraday" doctor --json
-          "$HOME/.local/bin/faraday" selftest --json
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$'; then
+            echo "invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          FARADAY_REPO="${GITHUB_REPOSITORY}" sh ./install.sh --yes --configure-apparmor --version "$TAG"
+          /usr/local/bin/faraday doctor --json
+          /usr/local/bin/faraday selftest --json

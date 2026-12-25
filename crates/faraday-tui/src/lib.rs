@@ -171,12 +171,10 @@ fn handle_key(
                     app.selected_receipt_idx += 1;
                 }
             }
-            TuiTab::Mdm => {
-                if app.mdm_selected_harness + 1 < app.mdm_harnesses.len() {
-                    app.mdm_selected_harness += 1;
-                    app.mdm_selected_file = 0;
-                    app.mdm_scroll = 0;
-                }
+            TuiTab::Mdm if app.mdm_selected_harness + 1 < app.mdm_harnesses.len() => {
+                app.mdm_selected_harness += 1;
+                app.mdm_selected_file = 0;
+                app.mdm_scroll = 0;
             }
             _ => {}
         },
@@ -184,12 +182,10 @@ fn handle_key(
             TuiTab::Audit => {
                 app.selected_receipt_idx = app.selected_receipt_idx.saturating_sub(1);
             }
-            TuiTab::Mdm => {
-                if app.mdm_selected_harness > 0 {
-                    app.mdm_selected_harness -= 1;
-                    app.mdm_selected_file = 0;
-                    app.mdm_scroll = 0;
-                }
+            TuiTab::Mdm if app.mdm_selected_harness > 0 => {
+                app.mdm_selected_harness -= 1;
+                app.mdm_selected_file = 0;
+                app.mdm_scroll = 0;
             }
             _ => {}
         },
@@ -209,15 +205,11 @@ fn handle_key(
                 app.mdm_scroll = 0;
             }
         }
-        KeyCode::PageDown => {
-            if app.active_tab == TuiTab::Mdm {
-                app.mdm_scroll = app.mdm_scroll.saturating_add(10);
-            }
+        KeyCode::PageDown if app.active_tab == TuiTab::Mdm => {
+            app.mdm_scroll = app.mdm_scroll.saturating_add(10);
         }
-        KeyCode::PageUp => {
-            if app.active_tab == TuiTab::Mdm {
-                app.mdm_scroll = app.mdm_scroll.saturating_sub(10);
-            }
+        KeyCode::PageUp if app.active_tab == TuiTab::Mdm => {
+            app.mdm_scroll = app.mdm_scroll.saturating_sub(10);
         }
         _ => {}
     }

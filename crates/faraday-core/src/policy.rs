@@ -76,8 +76,18 @@ pub enum AgentPreset {
 pub struct PhantomEnvSpec {
     pub env_var: &'static str,
     pub host: &'static str,
+    pub extra_hosts: &'static [&'static str],
     pub header_name: &'static str,
     pub value_prefix: &'static str,
+}
+
+impl PhantomEnvSpec {
+    pub fn allowed_hosts(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(1 + self.extra_hosts.len());
+        out.push(self.host);
+        out.extend_from_slice(self.extra_hosts);
+        out
+    }
 }
 
 impl AgentPreset {
@@ -133,6 +143,7 @@ impl AgentPreset {
             Self::Gemini | Self::Agy => &[
                 "generativelanguage.googleapis.com",
                 "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
                 "oauth2.googleapis.com",
                 "accounts.google.com",
             ],
@@ -169,36 +180,49 @@ impl AgentPreset {
             PhantomEnvSpec {
                 env_var: "ANTHROPIC_API_KEY",
                 host: "api.anthropic.com",
+                extra_hosts: &[],
                 header_name: "x-api-key",
                 value_prefix: "",
             },
             PhantomEnvSpec {
                 env_var: "OPENAI_API_KEY",
                 host: "api.openai.com",
+                extra_hosts: &[],
                 header_name: "Authorization",
                 value_prefix: "Bearer ",
             },
             PhantomEnvSpec {
                 env_var: "GEMINI_API_KEY",
                 host: "generativelanguage.googleapis.com",
+                extra_hosts: &[],
+                header_name: "x-goog-api-key",
+                value_prefix: "",
+            },
+            PhantomEnvSpec {
+                env_var: "GOOGLE_API_KEY",
+                host: "generativelanguage.googleapis.com",
+                extra_hosts: &[],
                 header_name: "x-goog-api-key",
                 value_prefix: "",
             },
             PhantomEnvSpec {
                 env_var: "GITHUB_TOKEN",
                 host: "api.github.com",
+                extra_hosts: &["github.com"],
                 header_name: "Authorization",
                 value_prefix: "Bearer ",
             },
             PhantomEnvSpec {
                 env_var: "GH_TOKEN",
                 host: "api.github.com",
+                extra_hosts: &["github.com"],
                 header_name: "Authorization",
                 value_prefix: "Bearer ",
             },
             PhantomEnvSpec {
                 env_var: "OPENROUTER_API_KEY",
                 host: "openrouter.ai",
+                extra_hosts: &[],
                 header_name: "Authorization",
                 value_prefix: "Bearer ",
             },
@@ -238,8 +262,14 @@ pub struct NetworkRule {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsPolicy {
+    /// Estimated session spend ceiling based on per-request proxy charge (not provider billing API metering).
     #[serde(default = "default_max_session_usd")]
     pub max_session_usd: f64,
+    /// Outbound request cap enforced by `faraday-wire`: exact per-HTTP-request count under
+    /// HTTP/TLS MITM inspection, and metered per CONNECT tunnel + client turn + 64 KiB outbound
+    /// chunks when TLS inspection is disabled (opaque hostname-only mode cannot parse HTTP/2 frames).
+    #[serde(default = "default_max_requests_per_session")]
+    pub max_requests_per_session: u64,
     #[serde(default = "default_max_mcp_retries")]
     pub max_mcp_retries_per_tool: u32,
     #[serde(default = "default_max_memory_mb")]
@@ -256,7 +286,10 @@ fn default_read_only_subpaths() -> Vec<String> {
     vec![
         "faraday.yaml",
         ".git/config",
+        ".git/config.worktree",
         ".git/hooks",
+        ".git/modules",
+        ".git/worktrees",
         ".gitmodules",
         ".gitattributes",
         ".husky",
@@ -267,15 +300,22 @@ fn default_read_only_subpaths() -> Vec<String> {
         ".lefthook.yml",
         ".devcontainer",
         ".github/workflows",
+        ".github/actions",
+        ".mvn",
+        "gradle/wrapper",
         ".envrc",
         ".vscode",
         ".idea",
         ".claude",
         ".codex",
         ".gemini",
+        ".antigravity",
         ".omp",
         ".agents",
         ".cursor",
+        ".cursorrules",
+        ".windsurfrules",
+        ".copilot",
         ".opencode",
         "opencode.json",
         ".cline",
@@ -297,9 +337,26 @@ fn default_deny_read_write() -> Vec<String> {
         "~/.kube",
         "~/.docker",
         "~/.config/sbx/credentials.yaml",
+        "~/.cargo/credentials.toml",
+        "~/.cargo/credentials",
+        "~/.git-credentials",
+        "~/.config/git/credentials",
+        "~/.netrc",
+        "~/.config/gh",
+        "~/.npmrc",
+        "~/.pypirc",
+        "~/.gnupg",
+        "~/.azure",
+        "~/Library/Keychains",
+        "~/.local/share/keyrings",
         ".env",
         ".env.*",
+        ".npmrc",
+        ".pypirc",
         "*.local.json",
+        "*.pem",
+        "*.key",
+        "terraform.tfstate*",
     ]
     .into_iter()
     .map(String::from)
@@ -331,7 +388,6 @@ fn default_strip_all_except() -> Vec<String> {
         "PIP_CERT",
         "RUSTUP_HOME",
         "CARGO_HOME",
-        "FARADAY_MCP_TRUSTED_READ_TOOLS",
         "FARADAY_MCP_INTERACTIVE_APPROVE",
     ]
     .into_iter()
@@ -360,6 +416,7 @@ fn default_dlp_redact_hosts() -> Vec<String> {
         "api.openai.com",
         "generativelanguage.googleapis.com",
         "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
         "api.githubcopilot.com",
         "openrouter.ai",
     ]
@@ -374,6 +431,10 @@ fn default_safe_methods() -> Vec<String> {
 
 fn default_max_session_usd() -> f64 {
     15.0
+}
+
+fn default_max_requests_per_session() -> u64 {
+    2000
 }
 
 fn default_max_mcp_retries() -> u32 {
@@ -430,6 +491,7 @@ impl Default for LimitsPolicy {
     fn default() -> Self {
         Self {
             max_session_usd: default_max_session_usd(),
+            max_requests_per_session: default_max_requests_per_session(),
             max_mcp_retries_per_tool: default_max_mcp_retries(),
             max_memory_mb: default_max_memory_mb(),
             max_pids: default_max_pids(),
@@ -482,6 +544,21 @@ impl Policy {
                 "limits.max_session_usd must be a finite non-negative number",
             ));
         }
+        if self.limits.max_requests_per_session == 0 {
+            return Err(FaradayError::fail_closed(
+                "limits.max_requests_per_session must be > 0",
+            ));
+        }
+        if self.network.upstream_proxy.is_some() {
+            return Err(FaradayError::fail_closed(
+                "network.upstream_proxy is not supported yet; refusing to ignore configured upstream proxy (fail-closed)",
+            ));
+        }
+        if self.network.max_body_bytes == 0 {
+            return Err(FaradayError::fail_closed(
+                "network.max_body_bytes must be > 0",
+            ));
+        }
         if self.limits.max_memory_mb == 0 {
             return Err(FaradayError::fail_closed(
                 "limits.max_memory_mb must be > 0",
@@ -515,12 +592,34 @@ impl Policy {
                 }
             }
         }
-        // Prevent allow_write from escaping with an empty string
+        // Reject empty, absolute (`/`), parent-traversal (`..`), or mixed root `.` entries
+        // in `workspace.allow_write` (full workspace RW is ONLY exact `["."]`).
+        let is_exact_full_rw = self.workspace.allow_write.len() == 1
+            && self.workspace.allow_write[0].trim() == ".";
         for p in &self.workspace.allow_write {
-            if p.trim().is_empty() {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
                 return Err(FaradayError::fail_closed(
                     "workspace.allow_write entries must not be empty",
                 ));
+            }
+            if !is_exact_full_rw && matches!(trimmed, "." | "./") {
+                return Err(FaradayError::fail_closed(format!(
+                    "workspace.allow_write entry '{trimmed}' cannot be combined with other subpaths (use exact [\".\"] for full workspace RW)"
+                )));
+            }
+            if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+                return Err(FaradayError::fail_closed(format!(
+                    "workspace.allow_write entry '{trimmed}' must be workspace-relative (not absolute)"
+                )));
+            }
+            if std::path::Path::new(trimmed)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(FaradayError::fail_closed(format!(
+                    "workspace.allow_write entry '{trimmed}' must not contain '..' traversal"
+                )));
             }
         }
         Ok(())
@@ -543,14 +642,39 @@ impl Policy {
                     write_paths_allow: Vec::new(),
                 });
             }
-            if !self
-                .network
-                .dlp_redact_hosts
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(llm_host))
+            let is_auth_only_host = matches!(
+                llm_host.to_ascii_lowercase().as_str(),
+                "oauth2.googleapis.com"
+                    | "accounts.google.com"
+                    | "auth.openai.com"
+                    | "console.anthropic.com"
+                    | "platform.claude.com"
+            );
+            if !is_auth_only_host
+                && !self
+                    .network
+                    .dlp_redact_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(llm_host))
             {
                 self.network.dlp_redact_hosts.push((*llm_host).to_string());
             }
+        }
+        // Google OAuth userinfo lookup (`GET /oauth2/v2/userinfo`) used by Antigravity / Gemini CLI;
+        // strictly read-only GET/HEAD (never POST/PUT/DELETE) so Drive/Gmail/GCS writes stay blocked.
+        if matches!(preset, AgentPreset::Gemini | AgentPreset::Agy)
+            && !self
+                .network
+                .rules
+                .iter()
+                .any(|r| r.host.eq_ignore_ascii_case("www.googleapis.com"))
+        {
+            self.network.rules.push(NetworkRule {
+                host: "www.googleapis.com".to_string(),
+                tools: vec!["*".to_string()],
+                methods: vec!["GET".to_string(), "HEAD".to_string()],
+                write_paths_allow: Vec::new(),
+            });
         }
         // Standard git smart-HTTP fetch (`POST .../git-upload-pack`) + read-only registries
         if !self
@@ -701,6 +825,61 @@ impl Policy {
         out
     }
 
+    /// Return true if `host` matches at least one allowlisted rule in `network.rules`.
+    pub fn is_host_allowlisted(&self, host: &str) -> bool {
+        if self.network.mode == NetworkMode::DenyAll {
+            return false;
+        }
+        let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+        self.network.rules.iter().any(|rule| {
+            let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(suffix) = rule_host.strip_prefix("*.") {
+                host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lc == rule_host
+            }
+        })
+    }
+
+    /// Return true if `peer_tool` is permitted to contact `host` under any HTTP method
+    /// (used for HTTPS CONNECT pre-check before TLS MITM decryption so POST-only rules work).
+    pub fn check_connect_host_and_tool(
+        &self,
+        peer_tool: &str,
+        host: &str,
+    ) -> std::result::Result<(), String> {
+        if self.network.mode == NetworkMode::DenyAll {
+            return Err("network mode is deny-all".to_string());
+        }
+        let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+        let tool_lc = peer_tool.to_ascii_lowercase();
+        if tool_lc.starts_with("untrusted:") {
+            return Err(format!(
+                "untrusted binary '{peer_tool}' is not permitted to access host '{host}'"
+            ));
+        }
+        for rule in &self.network.rules {
+            let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
+            let host_matches = if let Some(suffix) = rule_host.strip_prefix("*.") {
+                host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
+            } else {
+                host_lc == rule_host
+            };
+            if !host_matches {
+                continue;
+            }
+            if !rule.tools.is_empty()
+                && !rule.tools.iter().any(|t| tool_matches_rule(&tool_lc, t))
+            {
+                return Err(format!(
+                    "tool '{peer_tool}' is not permitted to access host '{host}'"
+                ));
+            }
+            return Ok(());
+        }
+        Err(format!("host '{host}' is not in network.rules allowlist"))
+    }
+
     /// Check whether an outbound L7 request is permitted for a given peer tool binary.
     pub fn check_network_request(
         &self,
@@ -716,6 +895,14 @@ impl Policy {
         let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
         let method_uc = method.to_ascii_uppercase();
         let tool_lc = peer_tool.to_ascii_lowercase();
+
+        // Untrusted binaries (workspace-local, /tmp, LD_PRELOAD-tainted, etc.) NEVER match
+        // any allowlist rule, even when `rule.tools` is empty!
+        if tool_lc.starts_with("untrusted:") {
+            return Err(format!(
+                "untrusted binary '{peer_tool}' is not permitted to access host '{host}'"
+            ));
+        }
 
         for rule in &self.network.rules {
             let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
@@ -741,8 +928,21 @@ impl Policy {
 
             let method_allowed = rule.methods.iter().any(|m| m.eq_ignore_ascii_case(&method_uc));
             let is_write = matches!(method_uc.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+            let raw_path_only = path
+                .split_once('?')
+                .map(|(p, _)| p)
+                .unwrap_or(path)
+                .split('#')
+                .next()
+                .unwrap_or(path);
+            let has_encoded_slash = raw_path_only.to_ascii_lowercase().contains("%2f");
             if method_allowed {
                 if is_write && !rule.write_paths_allow.is_empty() {
+                    if has_encoded_slash {
+                        return Err(format!(
+                            "encoded path separator '%2F' rejected on restricted write path '{path}'"
+                        ));
+                    }
                     let path_ok = rule
                         .write_paths_allow
                         .iter()
@@ -757,6 +957,7 @@ impl Policy {
             }
 
             if is_write
+                && !has_encoded_slash
                 && rule
                     .write_paths_allow
                     .iter()
@@ -777,6 +978,10 @@ impl Policy {
 /// Match a canonicalized peer tool basename against a policy rule tool name,
 /// handling common versioned/helper binaries (`git-remote-https` -> `git`, `python3.12` -> `python3`).
 pub fn tool_matches_rule(peer_tool_lc: &str, rule_tool: &str) -> bool {
+    // Untrusted binaries (workspace-local, /tmp, etc.) NEVER match any rule, including `"*"`.
+    if peer_tool_lc.starts_with("untrusted:") {
+        return false;
+    }
     let r = rule_tool.to_ascii_lowercase();
     if r == "*" || r == peer_tool_lc {
         return true;
@@ -815,40 +1020,32 @@ pub fn path_matches_prefix(norm_path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Normalize an HTTP request path before policy prefix matching and upstream forwarding
-/// to defeat `..`, `//`, and double/single percent-encoding traversal bypasses.
+/// Normalize an HTTP request path before policy prefix matching
+/// to defeat `..`, `//`, CTL injection, encoded-slash traversal, and double percent-encoding bypasses.
+/// Splits on literal `/` BEFORE percent-decoding each segment so policy normalization and
+/// `validate_forward_http_target` always agree on path hierarchy.
 pub fn normalize_http_path(raw: &str) -> std::result::Result<String, String> {
-    if raw.contains('\0') {
-        return Err("request path contains NUL byte".to_string());
+    validate_raw_target_bytes(raw)?;
+    let (path_and_frag, query_opt) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
+    if let Some(q) = query_opt {
+        let q_no_frag = q.split('#').next().unwrap_or(q);
+        validate_query_percent_encoding(q_no_frag)?;
     }
-    let path_only = raw.split(['?', '#']).next().unwrap_or("/");
-    let mut decoded = path_only.to_string();
-    // Iteratively decode up to 3 passes and fail closed if `%25` double-encoding persists.
-    for _ in 0..3 {
-        if !decoded.contains('%') {
-            break;
+    let path_only = path_and_frag.split('#').next().unwrap_or("/");
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in path_only.split('/') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
         }
-        let next = percent_decode_strict(&decoded)?;
-        if next.contains('\0') {
-            return Err("percent-decoded request path contains NUL byte".to_string());
+        if raw_seg == ".." {
+            segments.pop();
+            continue;
         }
-        if next == decoded {
-            break;
-        }
-        decoded = next;
-    }
-    if decoded.contains('%') {
-        return Err("nested/double percent-encoding rejected in request path".to_string());
-    }
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in decoded.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                segments.pop();
-            }
-            s => segments.push(s),
-        }
+        let decoded = validate_path_segment(raw_seg)?;
+        segments.push(decoded);
     }
     if segments.is_empty() {
         Ok("/".to_string())
@@ -857,6 +1054,112 @@ pub fn normalize_http_path(raw: &str) -> std::result::Result<String, String> {
     }
 }
 
+/// Validate a single raw path segment (split on literal `/`):
+/// - Rejects double/nested percent-encoding (`%25...`), malformed `%`, invalid UTF-8, and C0/DEL/C1 CTLs.
+/// - Rejects encoded backslashes (`%5c`/`%5C`) and any encoded dot-segments or encoded-slash traversal
+///   (e.g. `%2e%2e`, `..%2fpulls`, `a%2f..%2fb`) so upstream routers and policy matching can never diverge.
+fn validate_path_segment(raw_seg: &str) -> std::result::Result<String, String> {
+    if !raw_seg.contains('%') {
+        if raw_seg.contains('\\') {
+            return Err("backslash rejected in HTTP request path".to_string());
+        }
+        return Ok(raw_seg.to_string());
+    }
+    let decoded = percent_decode_strict(raw_seg)?;
+    if decoded.contains('%') {
+        return Err("nested/double percent-encoding rejected in request path".to_string());
+    }
+    if decoded.contains('\\') {
+        return Err("encoded backslash rejected in HTTP request path".to_string());
+    }
+    if decoded == "." || decoded == ".." {
+        return Err("percent-encoded dot-segment rejected in HTTP request target".to_string());
+    }
+    if decoded.contains('/') {
+        for sub in decoded.split('/') {
+            if sub == "." || sub == ".." {
+                return Err(
+                    "percent-encoded path separator traversal rejected in HTTP request target"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(decoded)
+}
+
+/// Validate a raw RFC-3986 HTTP/1.1 request-target (origin-form) for safe upstream forwarding
+/// WITHOUT decoding `%2F` or `%20` on the wire (defeating CRLF request splitting while
+/// preserving validated encoded path segments and spaces).
+pub fn validate_forward_http_target(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err(
+            "HTTP request target must be a non-empty origin-form path starting with '/'"
+                .to_string(),
+        );
+    }
+    validate_raw_target_bytes(raw)?;
+    // Run full path + query CTL, encoded-slash traversal & double-encoding validation first.
+    let _ = normalize_http_path(raw)?;
+
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    let (path_part, query_opt) = match no_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (no_frag, None),
+    };
+
+    let mut raw_segments: Vec<&str> = Vec::new();
+    let trailing_slash = path_part.len() > 1 && path_part.ends_with('/');
+    for seg in path_part.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            raw_segments.pop();
+            continue;
+        }
+        let _ = validate_path_segment(seg)?;
+        raw_segments.push(seg);
+    }
+
+    let mut clean_path = if raw_segments.is_empty() {
+        "/".to_string()
+    } else if trailing_slash {
+        format!("/{}/", raw_segments.join("/"))
+    } else {
+        format!("/{}", raw_segments.join("/"))
+    };
+
+    if let Some(q) = query_opt {
+        clean_path.push('?');
+        clean_path.push_str(q);
+    }
+    Ok(clean_path)
+}
+
+/// Reject any raw byte `< 0x21` (C0 CTLs + raw ASCII space 0x20) or `>= 0x7F` (DEL + non-ASCII)
+/// in an HTTP/1.1 request-target to defeat request-line splitting and smuggling.
+fn validate_raw_target_bytes(raw: &str) -> std::result::Result<(), String> {
+    if raw.bytes().any(|b| !(0x21..0x7F).contains(&b)) {
+        return Err(
+            "request target contains illegal control, whitespace, or non-ASCII byte".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate query percent-encoding: reject malformed `%`, any decoded CTL (`< 0x20`),
+/// and any byte `>= 0x7F` (DEL + non-ASCII), while preserving RFC-3986 `%20` (encoded space,
+/// NOT a CTL) verbatim on the wire (raw unencoded space `0x20` is already rejected by
+/// `validate_raw_target_bytes` using `< 0x21`).
+fn validate_query_percent_encoding(query: &str) -> std::result::Result<(), String> {
+    let _ = percent_decode_strict(query)?;
+    Ok(())
+}
+
+/// Strictly percent-decode a path segment or query string for inspection:
+/// rejects malformed `%XX`, all decoded CTLs `< 0x20`, and all bytes `>= 0x7F` (DEL and
+/// non-ASCII), while allowing RFC-3986 `%20` (encoded space) to be forwarded verbatim on the wire.
 fn percent_decode_strict(input: &str) -> std::result::Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -864,12 +1167,18 @@ fn percent_decode_strict(input: &str) -> std::result::Result<String, String> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
-                return Err("malformed percent-encoding in request path".to_string());
+                return Err("malformed percent-encoding in request target".to_string());
             }
             let hi = std::str::from_utf8(&bytes[i + 1..i + 3])
                 .map_err(|_| "non-UTF8 percent-encoding".to_string())?;
             let b = u8::from_str_radix(hi, 16)
                 .map_err(|_| "invalid hex in percent-encoding".to_string())?;
+            if !(0x20..0x7F).contains(&b) {
+                return Err(
+                    "percent-encoded control or non-ASCII byte (<0x20 or >=0x7F) rejected in request target"
+                        .to_string(),
+                );
+            }
             out.push(b);
             i += 3;
         } else {
@@ -877,7 +1186,12 @@ fn percent_decode_strict(input: &str) -> std::result::Result<String, String> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| "request path is not valid UTF-8".to_string())
+    let decoded =
+        String::from_utf8(out).map_err(|_| "request target is not valid UTF-8".to_string())?;
+    if decoded.chars().any(|c| c.is_control()) {
+        return Err("percent-decoded Unicode/C1 control character rejected in request target".to_string());
+    }
+    Ok(decoded)
 }
 
 /// Resolve Faraday's state home directory. Precedence:
@@ -914,6 +1228,7 @@ mod tests {
         assert!(p
             .check_network_request("python3", "api.github.com", "GET", "/repos/org/repo")
             .is_err());
+        assert!(!tool_matches_rule("untrusted:/work/pwn", "*"));
         assert!(p
             .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/issues")
             .is_err());
@@ -980,6 +1295,24 @@ network:
             assert!(ro_default.contains(&req.to_string()), "missing default RO path {req}");
         }
         assert!(!ro_default.contains(&"tests".to_string()));
+
+        // Encoded slash traversal (`..%2fpulls`) MUST be rejected by BOTH policy & forwarder!
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org/repo/..%2fpulls")
+            .is_err());
+        assert!(validate_forward_http_target("/repos/org/repo/..%2fpulls").is_err());
+        assert!(p
+            .check_network_request("gh", "api.github.com", "POST", "/repos/org%2Frepo/pulls")
+            .is_err());
+        // Valid GET with `%2F` (no dot-segments) and `%20` preserves encodings verbatim on wire!
+        assert_eq!(
+            validate_forward_http_target("/projects/org%2Frepo/file%20name?q=a%20b").unwrap(),
+            "/projects/org%2Frepo/file%20name?q=a%20b"
+        );
+        // C1 control (`%C2%85` NEL) and raw space/CRLF MUST be rejected
+        assert!(validate_forward_http_target("/foo%C2%85bar").is_err());
+        assert!(validate_forward_http_target("/foo bar").is_err());
+        assert!(validate_forward_http_target("/foo%0d%0aX-Evil:1").is_err());
 
         // Strict/CI policies that explicitly lock `tests` still honor allow_test_edits=true
         let mut strict_p = p.clone();

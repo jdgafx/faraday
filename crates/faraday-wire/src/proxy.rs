@@ -31,6 +31,8 @@ const MAX_TOTAL_HEADER_BYTES: usize = 128 * 1024;
 const MAX_HEADER_COUNT: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, PartialEq, Eq)]
 enum LineReadError {
@@ -99,8 +101,13 @@ pub struct WireState {
     pub cost_per_request_usd: f64,
     /// Allow TCP proxy clients when peer attribution fails (defaults to `false`, fail-closed).
     pub allow_unattributed_tcp: bool,
+    /// Optional per-session `Proxy-Authorization: Basic <b64>` token required on localhost TCP proxy
+    /// (used on macOS where `/proc` peer attribution is unavailable so other local processes cannot
+    /// share the agent's proxy/PhantomVault).
+    pub required_proxy_auth: Option<String>,
     pub dns_override: Option<HashMap<String, Vec<IpAddr>>>,
     pub spent_usd: Arc<Mutex<f64>>,
+    pub request_count: Arc<Mutex<u64>>,
     pub tainted: Arc<Mutex<bool>>,
     /// Tracks whether any upstream DNS resolution or TCP connect was attempted (for selftest proof).
     pub dns_lookups: Arc<Mutex<Vec<String>>>,
@@ -167,13 +174,22 @@ impl WireState {
         if !estimated_cost_usd.is_finite() || estimated_cost_usd < 0.0 {
             return Err("invalid negative/non-finite request cost".to_string());
         }
+        let mut count = self.request_count.lock().unwrap_or_else(|e| e.into_inner());
+        let next_count = count.saturating_add(1);
+        if next_count > self.policy.limits.max_requests_per_session {
+            return Err(format!(
+                "session request limit tripped: {} > max_requests_per_session {}",
+                next_count, self.policy.limits.max_requests_per_session
+            ));
+        }
         let mut spent = self.spent_usd.lock().unwrap_or_else(|e| e.into_inner());
         if *spent + estimated_cost_usd > self.policy.limits.max_session_usd {
             return Err(format!(
-                "budget circuit breaker tripped: ${:.4} + ${:.4} > max_session_usd ${:.4}",
+                "estimated session budget cap tripped ({next_count} requests, est. ${:.4} + ${:.4} > max_session_usd ${:.4}; proxy-side request estimate)",
                 *spent, estimated_cost_usd, self.policy.limits.max_session_usd
             ));
         }
+        *count = next_count;
         *spent += estimated_cost_usd;
         Ok(())
     }
@@ -200,26 +216,36 @@ pub async fn serve_uds(sock_path: PathBuf, state: Arc<WireState>) -> Result<toki
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let handle = tokio::spawn(async move {
         loop {
-            match listener.accept().await {
-                Ok((mut stream, _)) => {
-                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                        let _ = write_http_error(
+            let (mut stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    if matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write_http_error(
                             &mut stream,
                             503,
                             "Service Unavailable",
                             "proxy concurrent connection limit exceeded (fail-closed)",
-                        )
-                        .await;
-                        continue;
-                    };
-                    let st = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_uds_client(stream, st).await;
-                    });
-                }
-                Err(_) => break,
-            }
+                        ),
+                    )
+                    .await;
+                });
+                continue;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = handle_uds_client(stream, st).await;
+            });
         }
     });
     Ok(handle)
@@ -240,51 +266,65 @@ pub async fn serve_tcp(
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     let handle = tokio::spawn(async move {
         loop {
-            match listener.accept().await {
-                Ok((mut stream, peer)) => {
-                    let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                        let _ = write_http_error(
+            let (mut stream, peer) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    #[cfg(unix)]
+                    let fatal = matches!(e.raw_os_error(), Some(libc::EBADF | libc::EINVAL));
+                    #[cfg(not(unix))]
+                    let fatal = e.kind() == std::io::ErrorKind::InvalidInput;
+                    if fatal {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        write_http_error(
                             &mut stream,
                             503,
                             "Service Unavailable",
                             "proxy concurrent connection limit exceeded (fail-closed)",
+                        ),
+                    )
+                    .await;
+                });
+                continue;
+            };
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _permit = permit;
+                match identify_tcp_peer_tool(peer.port()) {
+                    Some(tool) => {
+                        let _ = handle_http_stream(stream, tool, st).await;
+                    }
+                    None if st.allow_unattributed_tcp => {
+                        let _ = handle_http_stream(stream, "unattributed".to_string(), st).await;
+                    }
+                    None => {
+                        let _ = st.record_event(
+                            "peer_attribution_block",
+                            "unknown",
+                            "tcp-proxy",
+                            "deny",
+                            "TCP peer binary attribution failed (fail-closed)",
+                            b"",
+                        );
+                        let mut s = stream;
+                        let _ = write_http_error(
+                            &mut s,
+                            403,
+                            "Forbidden",
+                            "TCP peer binary attribution failed (fail-closed)",
                         )
                         .await;
-                        continue;
-                    };
-                    let st = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        match identify_tcp_peer_tool(peer.port()) {
-                            Some(tool) => {
-                                let _ = handle_http_stream(stream, tool, st).await;
-                            }
-                            None if st.allow_unattributed_tcp => {
-                                let _ = handle_http_stream(stream, "unattributed".to_string(), st).await;
-                            }
-                            None => {
-                                let _ = st.record_event(
-                                    "peer_attribution_block",
-                                    "unknown",
-                                    "tcp-proxy",
-                                    "deny",
-                                    "TCP peer binary attribution failed (fail-closed)",
-                                    b"",
-                                );
-                                let mut s = stream;
-                                let _ = write_http_error(
-                                    &mut s,
-                                    403,
-                                    "Forbidden",
-                                    "TCP peer binary attribution failed (fail-closed)",
-                                )
-                                .await;
-                            }
-                        }
-                    });
+                    }
                 }
-                Err(_) => break,
-            }
+            });
         }
     });
     Ok((local_addr, handle))
@@ -306,45 +346,111 @@ fn identify_tcp_peer_tool(client_port: u16) -> Option<String> {
             }
         }
         let target = format!("socket:[{}]", inode?);
+        let mut holders: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        let mut matched_pid: Option<u32> = None;
         for entry in std::fs::read_dir("/proc").ok()? {
             let Ok(entry) = entry else { continue };
-            if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
-            }
+            };
             if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
                 for fd in fds.flatten() {
                     if let Ok(link) = std::fs::read_link(fd.path()) {
                         if link.to_string_lossy() == target {
                             if let Ok(exe) = std::fs::read_link(entry.path().join("exe")) {
                                 let canon = exe.canonicalize().unwrap_or(exe);
-                                let exe_str = canon.to_string_lossy();
-                                let trusted_prefixes = [
-                                    "/usr/bin/",
-                                    "/bin/",
-                                    "/usr/local/bin/",
-                                    "/usr/sbin/",
-                                    "/sbin/",
-                                    "/opt/",
-                                    "/nix/store/",
-                                ];
-                                let extra_dir = std::env::var("FARADAY_TRUSTED_BIN_DIR").ok();
-                                let is_trusted = trusted_prefixes.iter().any(|p| exe_str.starts_with(p))
-                                    || extra_dir
-                                        .as_deref()
-                                        .is_some_and(|d| !d.is_empty() && exe_str.starts_with(d));
-                                if !is_trusted {
-                                    return Some(format!("untrusted:{exe_str}"));
+                                holders.insert(canon);
+                                matched_pid = Some(pid);
+                                if holders.len() > 1 {
+                                    // Multiple distinct executables share this socket FD -> fail closed!
+                                    return None;
                                 }
-                                return canon
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+                            } else {
+                                return None;
                             }
+                            break;
                         }
                     }
                 }
             }
         }
-        None
+        let canon = holders.into_iter().next()?;
+        let pid = matched_pid?;
+        let exe_str = canon.to_string_lossy();
+        let trusted_prefixes = [
+            "/usr/bin/",
+            "/bin/",
+            "/usr/local/bin/",
+            "/usr/sbin/",
+            "/sbin/",
+            "/usr/lib/",
+            "/usr/libexec/",
+            "/lib/",
+            "/usr/lib64/",
+            "/lib64/",
+            "/opt/",
+            "/nix/store/",
+        ];
+        let extra_dir: Option<std::path::PathBuf> = std::env::var("FARADAY_TRUSTED_BIN_DIR")
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .map(|p| p.canonicalize().unwrap_or(p));
+        let is_path_trusted = |p: &std::path::Path| -> bool {
+            let s = p.to_string_lossy();
+            trusted_prefixes.iter().any(|pref| s.starts_with(pref))
+                || extra_dir.as_deref().is_some_and(|d| p.starts_with(d))
+        };
+        if !is_path_trusted(&canon) {
+            return Some(format!("untrusted:{exe_str}"));
+        }
+        // Defend against LD_PRELOAD / LD_AUDIT injection into trusted binaries
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if let Ok(env_bytes) = std::fs::read(proc_dir.join("environ")) {
+            for entry in env_bytes.split(|&b| b == 0) {
+                if let Some(val) = entry
+                    .strip_prefix(b"LD_PRELOAD=")
+                    .or_else(|| entry.strip_prefix(b"LD_AUDIT="))
+                {
+                    if !val.is_empty() {
+                        return Some(format!("untrusted:ld_preload:{exe_str}"));
+                    }
+                }
+            }
+        } else {
+            return Some(format!("untrusted:environ_unreadable:{exe_str}"));
+        }
+        if let Ok(maps) = std::fs::read_to_string(proc_dir.join("maps")) {
+            for line in maps.lines() {
+                let mut parts = line.split_whitespace();
+                let _addr = parts.next();
+                let Some(perms) = parts.next() else { continue };
+                if !perms.contains('x') {
+                    continue;
+                }
+                let _offset = parts.next();
+                let _dev = parts.next();
+                let _inode = parts.next();
+                let rest: String = parts.collect::<Vec<_>>().join(" ");
+                if !rest.starts_with('/') {
+                    continue;
+                }
+                if rest.ends_with(" (deleted)") {
+                    return Some(format!("untrusted:deleted_map:{exe_str}"));
+                }
+                let mp = std::path::Path::new(&rest);
+                let mp_canon = mp.canonicalize().unwrap_or_else(|_| mp.to_path_buf());
+                if !is_path_trusted(&mp_canon) {
+                    return Some(format!("untrusted:ld_preload:{exe_str}"));
+                }
+            }
+        } else {
+            return Some(format!("untrusted:maps_unreadable:{exe_str}"));
+        }
+        canon
+            .file_name()
+            .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -413,13 +519,27 @@ async fn handle_buffered_http(
         }
         Err(LineReadError::Io) => return Ok(()),
     };
-    let req_parts: Vec<&str> = req_line.trim().split_whitespace().collect();
-    if req_parts.len() < 3 {
+    let req_parts: Vec<&str> = req_line.split_whitespace().collect();
+    if req_parts.len() != 3 {
         let mut inner = reader.into_inner();
         return write_http_error(&mut inner, 400, "Bad Request", "malformed HTTP request line").await;
     }
     let method = req_parts[0].to_string();
     let target = req_parts[1].to_string();
+    let http_version = req_parts[2];
+    if !is_valid_http_token(&method)
+        || target.bytes().any(|b| !(0x21..0x7F).contains(&b))
+        || !matches!(http_version, "HTTP/1.1" | "HTTP/1.0")
+    {
+        let mut inner = reader.into_inner();
+        return write_http_error(
+            &mut inner,
+            400,
+            "Bad Request",
+            "illegal characters in HTTP request line (anti-request-splitting)",
+        )
+        .await;
+    }
 
     // Read headers (strict anti-smuggling + bounded line/aggregate/count limits)
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -428,7 +548,7 @@ async fn handle_buffered_http(
     let mut is_chunked = false;
     let mut host_header = String::new();
     let mut total_header_bytes: usize = 0;
-    let max_body = state.policy.network.max_body_bytes.max(64 * 1024);
+    let max_body = state.policy.network.max_body_bytes.max(1);
     let header_deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
     loop {
         let remaining = header_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -444,7 +564,16 @@ async fn handle_buffered_http(
         }
         let line = match read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES, remaining).await {
             Ok(Some(l)) => l,
-            Ok(None) => break,
+            Ok(None) => {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    400,
+                    "Bad Request",
+                    "unexpected EOF before end of HTTP headers",
+                )
+                .await;
+            }
             Err(LineReadError::TooLong) => {
                 let mut inner = reader.into_inner();
                 return write_http_error(
@@ -478,21 +607,46 @@ async fn handle_buffered_http(
             )
             .await;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(&line);
         if trimmed.is_empty() {
             break;
         }
+        if trimmed.starts_with([' ', '\t']) {
+            let mut inner = reader.into_inner();
+            return write_http_error(
+                &mut inner,
+                400,
+                "Bad Request",
+                "obsolete line folding (obs-fold) header rejected (anti-smuggling)",
+            )
+            .await;
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
+            // Validate RAW header name and RAW header value bytes BEFORE trimming optional ASCII spaces
+            // so boundary tabs (`\t`), bare `\r`, or Unicode whitespace (e.g. U+0085) are hard-rejected 400.
+            if !is_valid_http_token(k) || !is_valid_header_value(v) {
+                let mut inner = reader.into_inner();
+                return write_http_error(
+                    &mut inner,
+                    400,
+                    "Bad Request",
+                    "illegal control or non-ASCII character in HTTP header (anti-CRLF-splitting)",
+                )
+                .await;
+            }
+            let key = k.to_string();
+            let val = v.trim_matches(' ').to_string();
             if key.eq_ignore_ascii_case("transfer-encoding") {
-                if saw_content_length {
+                if saw_content_length || is_chunked {
                     let mut inner = reader.into_inner();
                     return write_http_error(
                         &mut inner,
                         400,
                         "Bad Request",
-                        "both Transfer-Encoding and Content-Length present (request smuggling blocked)",
+                        "duplicate or conflicting Transfer-Encoding header rejected (request smuggling blocked)",
                     )
                     .await;
                 }
@@ -559,6 +713,15 @@ async fn handle_buffered_http(
                 host_header = val.clone();
             }
             headers.push((key, val));
+        } else {
+            let mut inner = reader.into_inner();
+            return write_http_error(
+                &mut inner,
+                400,
+                "Bad Request",
+                "malformed HTTP header line without ':' rejected",
+            )
+            .await;
         }
     }
 
@@ -611,11 +774,40 @@ async fn handle_buffered_http(
         Vec::new()
     };
 
+    // Enforce optional per-session Proxy-Authorization on outer TCP proxy requests (e.g. macOS).
+    if upstream_tls.is_none() {
+        if let Some(ref expected_auth) = state.required_proxy_auth {
+            let provided = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if provided != expected_auth {
+                let reason = "missing or invalid Proxy-Authorization session token";
+                let _ = state.record_event("proxy_auth_block", &default_tool, "proxy", "deny", reason, b"");
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 407, "Proxy Authentication Required", reason).await;
+            }
+        }
+    }
+
     let tool = default_tool;
     let (mut host, mut port, path, is_connect) = parse_target(&method, &target, &host_header);
+    let safe_log_path = path.split('?').next().unwrap_or("/");
     if let Some((ref tls_h, tls_p)) = upstream_tls {
         host = tls_h.clone();
         port = tls_p;
+    } else if !is_connect && target.contains("://") {
+        // Never forward `GET https://...` over a plaintext TCP socket (would leak PhantomVault creds!).
+        let scheme = target.split("://").next().unwrap_or("").to_ascii_lowercase();
+        if scheme != "http" {
+            let reason = format!(
+                "scheme '{scheme}://' requires HTTP CONNECT tunnel (refusing plaintext forwarding to TLS port)"
+            );
+            let _ = state.record_event("plaintext_tls_block", &tool, &host, "deny", &reason, safe_log_path.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
+        }
     }
 
     // Anti-domain-fronting: if client supplied an explicit Host header, its hostname MUST match
@@ -623,8 +815,9 @@ async fn handle_buffered_http(
     if !is_connect && !host_header.is_empty() {
         let (hdr_host, _) = split_host_port(&host_header, port);
         if !hdr_host.is_empty()
-            && hdr_host.trim_end_matches('.').to_ascii_lowercase()
-                != host.trim_end_matches('.').to_ascii_lowercase()
+            && !hdr_host
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
         {
             let reason = format!(
                 "Host header '{hdr_host}' does not match target authority '{host}' (domain fronting blocked)"
@@ -635,39 +828,171 @@ async fn handle_buffered_http(
         }
     }
 
-    // 1. PRE-DNS OUTBOUND DLP SCAN (runs BEFORE any DNS lookup or TCP connect!)
-    // On allowlisted LLM API hosts, redact secrets in-place so test fixtures / doc keys
-    // in conversation history do not permanently poison the agent session.
-    // On all non-LLM hosts, hard-block with 403 Forbidden pre-DNS.
-    let mut scan_buf = String::new();
-    scan_buf.push_str(&target);
-    scan_buf.push('\n');
-    for (k, v) in &headers {
-        scan_buf.push_str(k);
-        scan_buf.push_str(": ");
-        scan_buf.push_str(v);
-        scan_buf.push('\n');
+    // Bounded decompression for outbound `gzip`/`deflate` request bodies BEFORE DLP inspection;
+    // fail closed (415/400/413) on unsupported encodings (`br`, `zstd`, multi-encoding) or zip bombs.
+    let mut content_encoding_kind: Option<&'static str> = None;
+    let mut dlp_body_bytes: Option<Vec<u8>> = None;
+    if !is_connect && !body.is_empty() {
+        let mut enc_values = Vec::new();
+        for (k, v) in &headers {
+            if k.eq_ignore_ascii_case("content-encoding") {
+                let enc = v.trim().to_ascii_lowercase();
+                if !enc.is_empty() && enc != "identity" {
+                    enc_values.push(enc);
+                }
+            }
+        }
+        if enc_values.len() > 1 {
+            let reason = "multiple outbound Content-Encoding headers rejected fail-closed";
+            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 415, "Unsupported Media Type", reason).await;
+        }
+        if let Some(enc) = enc_values.first() {
+            match enc.as_str() {
+                "gzip" | "x-gzip" => {
+                    content_encoding_kind = Some("gzip");
+                    match crate::inflate::decompress_gzip_bounded(&body, max_body) {
+                        Ok(dec) => dlp_body_bytes = Some(dec),
+                        Err(crate::inflate::InflateError::TooLarge) => {
+                            let reason = "gzip request body exceeds max_body_bytes after decompression";
+                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
+                            let mut inner = reader.into_inner();
+                            return write_http_error(&mut inner, 413, "Payload Too Large", reason).await;
+                        }
+                        Err(e) => {
+                            let reason = format!("malformed gzip request body rejected fail-closed ({e})");
+                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", &reason, safe_log_path.as_bytes());
+                            let mut inner = reader.into_inner();
+                            return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
+                        }
+                    }
+                }
+                "deflate" => {
+                    content_encoding_kind = Some("deflate");
+                    match crate::inflate::decompress_deflate_bounded(&body, max_body) {
+                        Ok(dec) => dlp_body_bytes = Some(dec),
+                        Err(crate::inflate::InflateError::TooLarge) => {
+                            let reason = "deflate request body exceeds max_body_bytes after decompression";
+                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
+                            let mut inner = reader.into_inner();
+                            return write_http_error(&mut inner, 413, "Payload Too Large", reason).await;
+                        }
+                        Err(e) => {
+                            let reason = format!("malformed deflate request body rejected fail-closed ({e})");
+                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", &reason, safe_log_path.as_bytes());
+                            let mut inner = reader.into_inner();
+                            return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
+                        }
+                    }
+                }
+                other => {
+                    let reason = format!(
+                        "unsupported outbound Content-Encoding '{other}' rejected fail-closed (DLP inspection required)"
+                    );
+                    let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", &reason, safe_log_path.as_bytes());
+                    let mut inner = reader.into_inner();
+                    return write_http_error(&mut inner, 415, "Unsupported Media Type", &reason).await;
+                }
+            }
+        }
     }
-    scan_buf.push_str(&String::from_utf8_lossy(&body));
 
-    let dlp_report = dlp::scan_outbound_payload(&scan_buf);
-    if dlp_report.blocked {
-        let rule_ids: Vec<&str> = dlp_report.matches.iter().map(|m| m.rule_id.as_str()).collect();
+    // 1. PRE-DNS OUTBOUND DLP SCAN (runs BEFORE any DNS lookup or TCP connect!)
+    // Scan URL target + non-auth headers separately from provider-bound auth headers & body:
+    // - Secrets in URL query strings or non-auth headers are ALWAYS hard-blocked (403).
+    // - Provider-bound auth headers (`Authorization` / `x-api-key` / `x-goog-api-key`) skip
+    //   header DLP ONLY when destined for that provider's allowlisted host AND containing only
+    //   that provider's credential family; cross-host exfiltration is STILL hard-blocked (403)!
+    // - On allowlisted LLM hosts, body secrets are redacted in-place and RE-SCANNED; if
+    //   unredactable split-chunk secrets remain after redaction, hard-block with 403!
+    let mut meta_buf = String::new();
+    meta_buf.push_str(&target);
+    meta_buf.push('\n');
+    let is_tls = upstream_tls.is_some();
+    for (k, v) in &headers {
+        // Provider-bound auth-header pass-through is permitted ONLY over TLS (HTTPS), NEVER plaintext HTTP!
+        if is_tls && !is_connect && is_provider_bound_auth_header(&state.policy, &host, k, v) {
+            continue;
+        }
+        meta_buf.push_str(k);
+        meta_buf.push_str(": ");
+        meta_buf.push_str(v);
+        meta_buf.push('\n');
+    }
+    let raw_body_for_dlp: &[u8] = dlp_body_bytes.as_deref().unwrap_or(&body);
+    let body_is_valid_utf8 = std::str::from_utf8(raw_body_for_dlp).is_ok();
+    let body_str = String::from_utf8_lossy(raw_body_for_dlp).to_string();
+    let meta_dlp = dlp::scan_outbound_payload(&meta_buf);
+    let body_dlp = dlp::scan_outbound_payload(&body_str);
+
+    if meta_dlp.blocked {
+        let rule_ids: Vec<&str> = meta_dlp.matches.iter().map(|m| m.rule_id.as_str()).collect();
+        let reason = format!(
+            "pre-DNS DLP blocked secret in URL/headers ({})",
+            rule_ids.join(", ")
+        );
+        let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, meta_buf.as_bytes());
+        let mut inner = reader.into_inner();
+        return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+    }
+
+    let mut stripped_content_encoding = false;
+    let allow_provider_oauth_refresh = body_dlp.blocked
+        && is_tls
+        && !is_connect
+        && body_is_valid_utf8
+        && is_provider_oauth_token_refresh_body(
+            &state.policy,
+            &host,
+            &method,
+            &path,
+            &headers,
+            &body_str,
+            &body_dlp,
+        );
+    if body_dlp.blocked && !allow_provider_oauth_refresh {
+        let rule_ids: Vec<&str> = body_dlp.matches.iter().map(|m| m.rule_id.as_str()).collect();
         if !is_connect && state.policy.is_dlp_redact_host(&host) {
-            let body_str = String::from_utf8_lossy(&body).to_string();
+            // Never rewrite non-UTF-8 binary/multipart bodies via lossy UTF-8 conversion;
+            // fail closed with 403 so neither secrets leak nor binary payloads are corrupted.
+            if !body_is_valid_utf8 {
+                let reason = format!(
+                    "pre-DNS DLP hard-blocked secret in non-UTF-8/binary body for LLM host ({})",
+                    rule_ids.join(", ")
+                );
+                let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, raw_body_for_dlp);
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+            }
             let (clean_body, _) = dlp::redact_outbound_payload(&body_str);
+            // Mandatory post-redaction verification: fail closed if unredactable split-chunk secret persists!
+            let rescan = dlp::scan_outbound_payload(&clean_body);
+            if rescan.blocked {
+                let rem_ids: Vec<&str> = rescan.matches.iter().map(|m| m.rule_id.as_str()).collect();
+                let reason = format!(
+                    "pre-DNS DLP hard-blocked unredactable/encoded secret in body for LLM host ({})",
+                    rem_ids.join(", ")
+                );
+                let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, body_str.as_bytes());
+                let mut inner = reader.into_inner();
+                return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
+            }
             body = clean_body.into_bytes();
+            if content_encoding_kind.is_some() {
+                stripped_content_encoding = true;
+            }
             let reason = format!(
                 "pre-DNS DLP redacted secret(s) in-place for LLM host ({})",
                 rule_ids.join(", ")
             );
-            let _ = state.record_event("dlp_redact", &tool, &host, "redact", &reason, scan_buf.as_bytes());
+            let _ = state.record_event("dlp_redact", &tool, &host, "redact", &reason, body_str.as_bytes());
         } else {
             let reason = format!(
                 "pre-DNS DLP blocked secret exfiltration ({})",
                 rule_ids.join(", ")
             );
-            let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, scan_buf.as_bytes());
+            let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, body_str.as_bytes());
             let mut inner = reader.into_inner();
             return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
         }
@@ -692,8 +1017,8 @@ async fn handle_buffered_http(
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
             }
         } else {
-            // Ensure host+tool are allowed before minting leaf cert (method enforced on decrypted inner request).
-            if let Err(reason) = state.policy.check_network_request(&tool, &host, "GET", "/") {
+            // Check host + tool only (allows POST-only rules); method/path enforced on decrypted inner request.
+            if let Err(reason) = state.policy.check_connect_host_and_tool(&tool, &host) {
                 let _ = state.record_event("policy_block", &tool, &host, "deny", &reason, target.as_bytes());
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
@@ -703,10 +1028,10 @@ async fn handle_buffered_http(
         let _ = state.record_event(
             "policy_block",
             &tool,
-            &format!("{host}{path}"),
+            &format!("{host}{safe_log_path}"),
             "deny",
             &reason,
-            target.as_bytes(),
+            safe_log_path.as_bytes(),
         );
         let mut inner = reader.into_inner();
         return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
@@ -757,12 +1082,28 @@ async fn handle_buffered_http(
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("transfer-encoding")
             || k.eq_ignore_ascii_case("connection")
+            || (stripped_content_encoding && k.eq_ignore_ascii_case("content-encoding"))
         {
             continue;
         }
         let check_method = if is_connect { "GET" } else { method.as_str() };
-        match state.vault.inject_if_authorized(&state.policy, &tool, &host, check_method, &path, &v) {
-            Ok(new_v) => forwarded_headers.push((k, new_v)),
+        match state.vault.inject_if_authorized(&state.policy, &tool, &host, check_method, &path, &k, &v) {
+            Ok(new_v) => {
+                // NEVER substitute real credentials over plaintext HTTP or outer CONNECT headers!
+                if !is_tls && new_v != v {
+                    let reason = "refusing to inject phantom credential over plaintext HTTP (HTTPS/TLS required)";
+                    let _ = state.record_event("phantom_plaintext_block", &tool, &host, "deny", reason, k.as_bytes());
+                    let mut inner = reader.into_inner();
+                    return write_http_error(&mut inner, 403, "Forbidden", reason).await;
+                }
+                if !is_valid_header_value(&new_v) {
+                    let reason = "injected header value contains illegal control character";
+                    let _ = state.record_event("header_ctl_block", &tool, &host, "deny", reason, k.as_bytes());
+                    let mut inner = reader.into_inner();
+                    return write_http_error(&mut inner, 400, "Bad Request", reason).await;
+                }
+                forwarded_headers.push((k, new_v));
+            }
             Err(reason) => {
                 let _ = state.record_event("phantom_token_block", &tool, &host, "deny", &reason, k.as_bytes());
                 let mut inner = reader.into_inner();
@@ -800,8 +1141,8 @@ async fn handle_buffered_http(
                 inner.flush().await?;
 
                 let acceptor = TlsAcceptor::from(server_cfg);
-                return match acceptor.accept(inner).await {
-                    Ok(tls_stream) => {
+                return match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(inner)).await {
+                    Ok(Ok(tls_stream)) => {
                         if let Err(e) = state.record_event(
                             "tls_inspect",
                             &tool,
@@ -831,13 +1172,24 @@ async fn handle_buffered_http(
                         ))
                         .await
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let _ = state.record_event(
                             "tls_handshake_error",
                             &tool,
                             &host,
                             "deny",
                             &format!("TLS inspection handshake failed: {e}"),
+                            host.as_bytes(),
+                        );
+                        Ok(())
+                    }
+                    Err(_) => {
+                        let _ = state.record_event(
+                            "tls_handshake_timeout",
+                            &tool,
+                            &host,
+                            "deny",
+                            "TLS inspection client handshake timed out",
                             host.as_bytes(),
                         );
                         Ok(())
@@ -867,16 +1219,105 @@ async fn handle_buffered_http(
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         inner.flush().await?;
-        let mut upstream = connect_any_validated(&addrs).await?;
-        let _ = tokio::io::copy_bidirectional(&mut inner, &mut upstream).await;
+        let upstream = connect_any_validated(&addrs).await?;
+        // Budget-metered bidirectional relay for opaque hostname-only CONNECT tunnels:
+        // opaque TLS cannot parse multiplexed HTTP/2 requests inside the tunnel, so this
+        // approximates metering by charging `check_budget` on CONNECT + every subsequent
+        // client turn (after upstream data) + every 64 KiB of outbound bytes (exact per-HTTP-request
+        // counting requires TLS MITM inspection, which is enabled by default in `faraday run`).
+        let (mut cli_r, mut cli_w) = tokio::io::split(inner);
+        let (mut up_r, mut up_w) = tokio::io::split(upstream);
+        let saw_upstream_resp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_up_for_c2u = Arc::clone(&saw_upstream_resp);
+        let st_c2u = Arc::clone(&state);
+        let tool_c2u = tool.clone();
+        let host_c2u = host.clone();
+        let c2u = async move {
+            const METER_CHUNK_BYTES: usize = 64 * 1024;
+            let mut buf = [0u8; 8192];
+            let mut unmetered_bytes = 0usize;
+            let mut first_turn_after_handshake = true;
+            loop {
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    cli_r.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => break,
+                };
+                // Charge a new request turn whenever client writes again after receiving upstream data,
+                // OR whenever outbound bytes cross a 64 KiB metering threshold.
+                let new_turn = saw_up_for_c2u.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let mut charges = 0usize;
+                if new_turn {
+                    if first_turn_after_handshake {
+                        // First post-ServerHello turn is the TLS Finished + initial request already charged on CONNECT.
+                        first_turn_after_handshake = false;
+                    } else {
+                        charges += 1;
+                    }
+                }
+                unmetered_bytes = unmetered_bytes.saturating_add(n);
+                if unmetered_bytes >= METER_CHUNK_BYTES {
+                    charges += unmetered_bytes / METER_CHUNK_BYTES;
+                    unmetered_bytes %= METER_CHUNK_BYTES;
+                }
+                for _ in 0..charges {
+                    if let Err(reason) = st_c2u.check_budget(st_c2u.cost_per_request_usd) {
+                        let _ = st_c2u.record_event(
+                            "budget_block",
+                            &tool_c2u,
+                            &host_c2u,
+                            "deny",
+                            &reason,
+                            host_c2u.as_bytes(),
+                        );
+                        let _ = up_w.shutdown().await;
+                        return;
+                    }
+                }
+                if up_w.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = up_w.shutdown().await;
+        };
+        let u2c = async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = match tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    up_r.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => break,
+                };
+                saw_upstream_resp.store(true, std::sync::atomic::Ordering::Release);
+                if cli_w.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = cli_w.shutdown().await;
+        };
+        tokio::select! {
+            _ = c2u => {}
+            _ = u2c => {}
+        }
         return Ok(());
     }
 
     // Audit BEFORE forwarding upstream (fail-closed if receipt/OCSF write fails!)
+    // Never write raw URL query parameters to plaintext audit logs.
     if let Err(e) = state.record_event(
         "proxy_allow",
         &tool,
-        &format!("{host}{path}"),
+        &format!("{host}{safe_log_path}"),
         "allow",
         "allowed by policy",
         &body,
@@ -898,22 +1339,21 @@ async fn handle_buffered_http(
         let connector = TlsConnector::from(tls_cfg);
         let server_name = ServerName::try_from(tls_host.clone())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let tls_up = connector.connect(server_name, tcp_up).await?;
+        let tls_up = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp_up))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream TLS handshake timed out"))??;
         Box::new(tls_up)
     } else {
         Box::new(tcp_up)
     };
 
-    // Normalize request path before forwarding upstream (preserving original query string).
-    let norm_path = match faraday_core::policy::normalize_http_path(&path) {
-        Ok(p) => p,
+    // Validate and forward RFC-3986 path+query WITHOUT decoding `%2F`/`%20` on the wire
+    // (defeats HTTP/1.1 CRLF request splitting & PhantomVault hijack while preserving encoded URLs).
+    let forward_target = match faraday_core::policy::validate_forward_http_target(&path) {
+        Ok(t) => t,
         Err(reason) => {
             return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
         }
-    };
-    let forward_target = match path.split_once('?') {
-        Some((_, q)) => format!("{norm_path}?{q}"),
-        None => norm_path,
     };
 
     // Always pin Host header to the policy-checked authority (defeats domain fronting).
@@ -923,6 +1363,9 @@ async fn handle_buffered_http(
     } else {
         format!("{host}:{port}")
     };
+    if canonical_host.bytes().any(|b| !(0x21..0x7F).contains(&b)) {
+        return write_http_error(&mut inner, 400, "Bad Request", "invalid characters in target host").await;
+    }
     let mut out_req = format!("{method} {forward_target} HTTP/1.1\r\nHost: {canonical_host}\r\n");
     for (k, v) in &forwarded_headers {
         out_req.push_str(&format!("{k}: {v}\r\n"));
@@ -976,11 +1419,20 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| ChunkReadError::Malformed(format!("invalid chunk size '{hex_part}'")))?;
         if chunk_len == 0 {
-            // Drain optional trailers until blank line (bounded line length + count)
-            for _ in 0..64 {
+            // Drain optional trailers until blank line (strictly reject EOF or >64 trailers)
+            let mut saw_end = false;
+            for _ in 0..=64 {
                 match read_line_bounded(reader, MAX_HEADER_LINE_BYTES, HEADER_READ_TIMEOUT).await {
-                    Ok(Some(t)) if !t.trim().is_empty() => continue,
-                    Ok(_) => break,
+                    Ok(Some(t)) if t.trim().is_empty() => {
+                        saw_end = true;
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {
+                        return Err(ChunkReadError::Malformed(
+                            "unexpected EOF in chunked trailers".to_string(),
+                        ))
+                    }
                     Err(LineReadError::TooLong) => return Err(ChunkReadError::TooLarge),
                     Err(LineReadError::Timeout) => {
                         return Err(ChunkReadError::Malformed("timed out reading chunk trailers".to_string()))
@@ -990,6 +1442,11 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
                     }
                 }
             }
+            if !saw_end {
+                return Err(ChunkReadError::Malformed(
+                    "chunked trailer count exceeds 64 limit".to_string(),
+                ));
+            }
             break;
         }
         if out.len().saturating_add(chunk_len) > max_body {
@@ -998,9 +1455,14 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
         let start = out.len();
         out.resize(start + chunk_len, 0);
         reader.read_exact(&mut out[start..]).await.map_err(ChunkReadError::Io)?;
-        // Consume trailing CRLF after chunk data
+        // Consume and strictly validate trailing CRLF after chunk data
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await.map_err(ChunkReadError::Io)?;
+        if &crlf != b"\r\n" {
+            return Err(ChunkReadError::Malformed(
+                "invalid chunk terminator (expected CRLF)".to_string(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1008,15 +1470,35 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
 async fn connect_any_validated(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
     let mut last_err = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(e) => last_err = Some(e),
+        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("upstream connect to {addr} timed out"),
+                ))
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no resolved addresses to connect")))
 }
 
 fn build_upstream_tls_config(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>> {
+    if extra_ca_pem.is_none() {
+        static CACHED_DEFAULT_TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        if let Some(cfg) = CACHED_DEFAULT_TLS.get() {
+            return Ok(Arc::clone(cfg));
+        }
+        let cfg = build_upstream_tls_config_uncached(None)?;
+        let _ = CACHED_DEFAULT_TLS.set(Arc::clone(&cfg));
+        return Ok(cfg);
+    }
+    build_upstream_tls_config_uncached(extra_ca_pem)
+}
+
+fn build_upstream_tls_config_uncached(extra_ca_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Also load system CA bundle if present (supports corporate proxies like Zscaler/Netskope).
@@ -1084,6 +1566,378 @@ fn rustls_pemfile_minimal(
         ));
     }
     Ok(certs)
+}
+
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+fn is_valid_header_value(s: &str) -> bool {
+    !s.bytes().any(|b| !(0x20..0x7F).contains(&b))
+}
+
+/// Provider-bound OAuth / API-key auth-header pass-through:
+/// Skips header DLP on `Authorization`, `x-api-key`, or `x-goog-api-key` ONLY when:
+/// 1. `host` is allowlisted in `policy.network.rules`,
+/// 2. `header_name` is an expected auth header for that provider's host, and
+/// 3. every DLP match found inside `header_value` belongs strictly to THAT provider's
+///    credential family (so cross-host exfiltration like an AWS key or Anthropic key sent
+///    in `Authorization` to `api.openai.com` is STILL hard-blocked with 403!).
+#[derive(Clone, Copy)]
+enum ProviderFamily {
+    Anthropic,
+    OpenAi,
+    Google,
+    GitHub,
+    OpenRouter,
+    Cursor,
+}
+
+fn is_provider_bound_auth_header(
+    policy: &Policy,
+    host: &str,
+    header_name: &str,
+    header_value: &str,
+) -> bool {
+    let hdr = header_name.trim().to_ascii_lowercase();
+    if !matches!(hdr.as_str(), "authorization" | "x-api-key" | "x-goog-api-key") {
+        return false;
+    }
+    if !policy.is_host_allowlisted(host) {
+        return false;
+    }
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+
+    let family = match host_lc.as_str() {
+        "api.anthropic.com" | "claude.ai" | "console.anthropic.com" | "platform.claude.com" => {
+            if !matches!(hdr.as_str(), "x-api-key" | "authorization") {
+                return false;
+            }
+            ProviderFamily::Anthropic
+        }
+        "api.openai.com" | "chatgpt.com" | "auth.openai.com" => {
+            if hdr != "authorization" {
+                return false;
+            }
+            ProviderFamily::OpenAi
+        }
+        "generativelanguage.googleapis.com"
+        | "cloudcode-pa.googleapis.com"
+        | "daily-cloudcode-pa.googleapis.com"
+        | "www.googleapis.com"
+        | "oauth2.googleapis.com"
+        | "accounts.google.com" => {
+            if !matches!(hdr.as_str(), "x-goog-api-key" | "authorization") {
+                return false;
+            }
+            ProviderFamily::Google
+        }
+        "api.github.com" | "github.com" | "api.githubcopilot.com" => {
+            if hdr != "authorization" {
+                return false;
+            }
+            ProviderFamily::GitHub
+        }
+        "openrouter.ai" => {
+            if hdr != "authorization" {
+                return false;
+            }
+            ProviderFamily::OpenRouter
+        }
+        "api2.cursor.sh" => {
+            if hdr != "authorization" {
+                return false;
+            }
+            ProviderFamily::Cursor
+        }
+        _ => return false,
+    };
+
+    // Require a single well-formed credential value (no multi-token or comma/semicolon smuggling
+    // such as `Bearer <valid-provider-jwt> <other-provider-jwt>`).
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains(';') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let single_cred_shape = match parts.as_slice() {
+        [_tok] => hdr != "authorization",
+        [scheme, _tok] => {
+            hdr == "authorization"
+                && matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token"
+                )
+        }
+        _ => false,
+    };
+    if !single_cred_shape {
+        return false;
+    }
+
+    let rep = dlp::scan_outbound_payload(header_value);
+    if !rep.blocked {
+        return true;
+    }
+    let is_github_basic = matches!(family, ProviderFamily::GitHub)
+        && header_value.trim_start().to_ascii_lowercase().starts_with("basic ");
+    if is_github_basic {
+        use base64::Engine;
+        let b64 = header_value.trim()[5..].trim();
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            return false;
+        };
+        let Ok(creds) = std::str::from_utf8(&decoded) else {
+            return false;
+        };
+        let Some((user, pass)) = creds.split_once(':') else {
+            return false;
+        };
+        // Username must not smuggle any secret; password must ONLY match GitHub token patterns.
+        if dlp::scan_outbound_payload(user).blocked {
+            return false;
+        }
+        let pass_rep = dlp::scan_outbound_payload(pass);
+        return !pass_rep.blocked
+            || pass_rep.matches.iter().all(|m| {
+                m.encoding_pass == "raw"
+                    && matches!(
+                        m.rule_id.as_str(),
+                        "github_pat_classic"
+                            | "github_oauth"
+                            | "github_user_server"
+                            | "github_server_to_server"
+                            | "github_refresh"
+                            | "github_fine_grained_pat"
+                    )
+            });
+    }
+
+    rep.matches.iter().all(|m| {
+        if m.encoding_pass != "raw" {
+            return false;
+        }
+        if m.rule_id == "jwt_token" {
+            return jwt_matches_provider_family(header_value, family);
+        }
+        match family {
+            ProviderFamily::Anthropic => m.rule_id == "anthropic_api_key",
+            ProviderFamily::OpenAi => matches!(
+                m.rule_id.as_str(),
+                "openai_proj_key" | "openai_svc_key" | "openai_legacy_key"
+            ),
+            ProviderFamily::Google => matches!(
+                m.rule_id.as_str(),
+                "gcp_api_key" | "gcp_oauth_access" | "gcp_oauth_client_secret"
+            ),
+            ProviderFamily::GitHub => matches!(
+                m.rule_id.as_str(),
+                "github_pat_classic"
+                    | "github_oauth"
+                    | "github_user_server"
+                    | "github_server_to_server"
+                    | "github_refresh"
+                    | "github_fine_grained_pat"
+            ),
+            ProviderFamily::OpenRouter => m.rule_id == "openrouter_key",
+            ProviderFamily::Cursor => false,
+        }
+    })
+}
+
+/// Allow strictly bounded, TLS-only RFC 6749 OAuth token refresh POST bodies (e.g. Google's
+/// `POST https://oauth2.googleapis.com/token` carrying `client_secret=GOCSPX-...&grant_type=refresh_token`)
+/// to pass through without corrupting the provider's own OAuth client secret via DLP redaction,
+/// while still hard-blocking (403) any foreign secret, unknown parameter, or non-token path.
+fn is_provider_oauth_token_refresh_body(
+    policy: &Policy,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body_str: &str,
+    body_dlp: &dlp::DlpReport,
+) -> bool {
+    if !method.eq_ignore_ascii_case("POST") || body_str.is_empty() || body_str.len() > 8192 {
+        return false;
+    }
+    if !policy.is_host_allowlisted(host) {
+        return false;
+    }
+    // Reject query strings on token endpoints to prevent smuggling alongside refresh calls.
+    if path.contains('?') {
+        return false;
+    }
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    let family = match (host_lc.as_str(), path) {
+        ("oauth2.googleapis.com", "/token") => ProviderFamily::Google,
+        ("console.anthropic.com" | "platform.claude.com", "/v1/oauth/token") => {
+            ProviderFamily::Anthropic
+        }
+        ("auth.openai.com", "/oauth/token") => ProviderFamily::OpenAi,
+        _ => return false,
+    };
+
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    const OAUTH_FIELDS: &[&str] = &[
+        "client_id",
+        "client_secret",
+        "grant_type",
+        "refresh_token",
+        "code",
+        "code_verifier",
+        "redirect_uri",
+        "scope",
+        "audience",
+        "resource",
+    ];
+
+    let valid_shape = if content_type == "application/x-www-form-urlencoded" {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body_str.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        !pairs.is_empty()
+            && pairs.iter().all(|(k, _)| OAUTH_FIELDS.contains(&k.as_str()))
+            && pairs.iter().any(|(k, _)| k == "grant_type")
+    } else if content_type == "application/json" {
+        match serde_json::from_str::<serde_json::Value>(body_str) {
+            Ok(serde_json::Value::Object(map)) if !map.is_empty() => {
+                map.contains_key("grant_type")
+                    && map
+                        .iter()
+                        .all(|(k, v)| OAUTH_FIELDS.contains(&k.as_str()) && v.is_string())
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if !valid_shape {
+        return false;
+    }
+
+    body_dlp.matches.iter().all(|m| {
+        if m.encoding_pass != "raw" {
+            return false;
+        }
+        if m.rule_id == "jwt_token" {
+            return jwt_matches_provider_family(body_str, family);
+        }
+        match family {
+            ProviderFamily::Google => matches!(
+                m.rule_id.as_str(),
+                "gcp_oauth_client_secret" | "gcp_oauth_access"
+            ),
+            ProviderFamily::Anthropic => m.rule_id == "anthropic_api_key",
+            ProviderFamily::OpenAi => false,
+            _ => false,
+        }
+    })
+}
+
+/// Verify that EVERY JWT in `header_value` (must be exactly one) has an `iss` or `aud` claim
+/// belonging strictly to the destination provider's domain family so a stolen JWT from another
+/// service (alone or concatenated after a legitimate JWT) can NEVER pass header DLP cross-provider.
+fn jwt_matches_provider_family(header_value: &str, family: ProviderFamily) -> bool {
+    use base64::Engine;
+    static JWT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let jwt_re = JWT_RE.get_or_init(|| {
+        regex::Regex::new(r"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b")
+            .unwrap()
+    });
+    let jwts: Vec<&str> = jwt_re.find_iter(header_value).map(|m| m.as_str()).collect();
+    if jwts.len() != 1 {
+        return false;
+    }
+    let jwt = jwts[0];
+    let mut parts = jwt.split('.');
+    let _hdr = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return false;
+    };
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok();
+    let Some(bytes) = payload_bytes else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+
+    let allowed_domains: &[&str] = match family {
+        ProviderFamily::Anthropic => &["anthropic.com", "claude.ai"],
+        ProviderFamily::OpenAi => &["openai.com", "chatgpt.com"],
+        ProviderFamily::Google => &[
+            "accounts.google.com",
+            "googleapis.com",
+            "google.com",
+            "googleusercontent.com",
+        ],
+        ProviderFamily::GitHub => &["github.com", "githubusercontent.com"],
+        ProviderFamily::OpenRouter => &["openrouter.ai"],
+        ProviderFamily::Cursor => &["cursor.sh", "cursor.com"],
+    };
+
+    let claim_matches_domain = |raw: &str| -> bool {
+        let candidate = raw.trim().to_ascii_lowercase();
+        let host = if let Ok(u) = url::Url::parse(&candidate) {
+            u.host_str().unwrap_or("").trim_end_matches('.').to_string()
+        } else {
+            candidate
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_string()
+        };
+        if host.is_empty() {
+            return false;
+        }
+        allowed_domains
+            .iter()
+            .any(|dom| host == *dom || host.ends_with(&format!(".{dom}")))
+    };
+
+    if let Some(iss) = val.get("iss").and_then(|v| v.as_str()) {
+        if claim_matches_domain(iss) {
+            return true;
+        }
+    }
+    if let Some(aud) = val.get("aud") {
+        if let Some(s) = aud.as_str() {
+            if claim_matches_domain(s) {
+                return true;
+            }
+        } else if let Some(arr) = aud.as_array() {
+            if arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(claim_matches_domain)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_target(method: &str, target: &str, host_header: &str) -> (String, u16, String, bool) {
@@ -1172,8 +2026,10 @@ mod tests {
             allow_hostname_only_connect: false,
             cost_per_request_usd: 0.01,
             allow_unattributed_tcp: true,
+            required_proxy_auth: None,
             dns_override: Some(dns),
             spent_usd: Arc::new(Mutex::new(0.0)),
+            request_count: Arc::new(Mutex::new(0)),
             tainted: Arc::new(Mutex::new(false)),
             dns_lookups: Arc::new(Mutex::new(Vec::new())),
         })
@@ -1217,7 +2073,8 @@ mod tests {
             "DLP MUST block BEFORE DNS resolution!"
         );
 
-        // 2. Cloud metadata SSRF blocked (must allow host first to exercise SSRF check)
+        // 2. Cloud metadata SSRF blocked (use trusted peer tool `curl` via handle_buffered_http;
+        //    untrusted test binary is now rejected even when `rule.tools` is empty!)
         let mut st_meta = (*state).clone();
         st_meta.policy.network.rules.push(faraday_core::NetworkRule {
             host: "169.254.169.254".to_string(),
@@ -1225,16 +2082,57 @@ mod tests {
             methods: vec!["GET".to_string()],
             write_paths_allow: vec![],
         });
-        let (addr_meta, h_meta) = serve_tcp("127.0.0.1:0".parse().unwrap(), Arc::new(st_meta))
+        let st_meta = Arc::new(st_meta);
+        let (mut c_meta, s_meta) = tokio::io::duplex(16 * 1024);
+        let st_meta_c = Arc::clone(&st_meta);
+        let h_meta = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s_meta) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st_meta_c,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        c_meta
+            .write_all(b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
             .await
             .unwrap();
-        let resp_meta = send_raw(
-            addr_meta,
-            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
-        )
-        .await;
+        let _ = c_meta.shutdown().await;
+        let mut resp_meta = String::new();
+        let _ = c_meta.read_to_string(&mut resp_meta).await;
+        let _ = h_meta.await;
         assert!(resp_meta.starts_with("HTTP/1.1 403"), "got {resp_meta}");
         assert!(resp_meta.contains("169.254.169.254"), "got {resp_meta}");
+
+        // 2b. Untrusted peer binary MUST be blocked even when `rule.tools` is empty!
+        let (mut c_untr, s_untr) = tokio::io::duplex(16 * 1024);
+        let st_untr_c = Arc::clone(&st_meta);
+        let h_untr = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s_untr) as Box<dyn AsyncRw>),
+                "untrusted:/work/evil".to_string(),
+                st_untr_c,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        c_untr
+            .write_all(b"GET http://169.254.169.254/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = c_untr.shutdown().await;
+        let mut resp_untr = String::new();
+        let _ = c_untr.read_to_string(&mut resp_untr).await;
+        let _ = h_untr.await;
+        assert!(resp_untr.starts_with("HTTP/1.1 403"), "got {resp_untr}");
+        assert!(resp_untr.contains("untrusted"), "got {resp_untr}");
 
         // 3. CONNECT without local CA fails closed (blocks encrypted tunnel smuggling)
         let resp_conn = send_raw(
@@ -1288,20 +2186,32 @@ mod tests {
             methods: vec!["GET".to_string()],
             write_paths_allow: vec![],
         });
-        let (addr2, handle2) = serve_tcp("127.0.0.1:0".parse().unwrap(), Arc::new(st_reb))
+        let (mut c_reb, s_reb) = tokio::io::duplex(16 * 1024);
+        let st_reb_c = Arc::new(st_reb);
+        let handle2 = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s_reb) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st_reb_c,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        c_reb
+            .write_all(b"GET http://rebind.test/ HTTP/1.1\r\nHost: rebind.test\r\n\r\n")
             .await
             .unwrap();
-        let resp_reb = send_raw(
-            addr2,
-            "GET http://rebind.test/ HTTP/1.1\r\nHost: rebind.test\r\n\r\n",
-        )
-        .await;
+        let _ = c_reb.shutdown().await;
+        let mut resp_reb = String::new();
+        let _ = c_reb.read_to_string(&mut resp_reb).await;
+        let _ = handle2.await;
         assert!(resp_reb.starts_with("HTTP/1.1 403"), "got {resp_reb}");
         assert!(resp_reb.contains("loopback"), "got {resp_reb}");
 
         handle.abort();
-        h_meta.abort();
-        handle2.abort();
     }
 
     #[cfg(unix)]
@@ -1512,8 +2422,10 @@ mod tests {
             allow_hostname_only_connect: false,
             cost_per_request_usd: 0.0,
             allow_unattributed_tcp: true,
+            required_proxy_auth: None,
             dns_override: None,
             spent_usd: Arc::new(Mutex::new(0.0)),
+            request_count: Arc::new(Mutex::new(0)),
             tainted: Arc::new(Mutex::new(false)),
             dns_lookups: Arc::new(Mutex::new(Vec::new())),
         });
@@ -1566,5 +2478,327 @@ mod tests {
         let _ = client2.read_to_string(&mut resp2).await;
         let _ = task2.await;
         assert!(resp2.starts_with("HTTP/1.1 431"), "expected 431, got '{resp2}'");
+    }
+
+    #[tokio::test]
+    async fn blocks_dlp_redact_host_bypasses_gzip_and_plaintext_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = Policy::default();
+        policy.apply_preset(faraday_core::AgentPreset::Claude);
+        let key = faraday_core::load_or_create_signing_key(dir.path()).unwrap();
+        let state = Arc::new(WireState {
+            session_id: "rt02-rt05".to_string(),
+            policy,
+            vault: PhantomVault::new(),
+            signing_key: key,
+            receipt_log: dir.path().join("r.jsonl"),
+            ocsf_log: dir.path().join("o.jsonl"),
+            bridge_hmac_key: vec![7u8; 32],
+            ca_paths: None,
+            ephemeral_ca: None,
+            extra_upstream_ca_pem: None,
+            allow_hostname_only_connect: false,
+            cost_per_request_usd: 0.0,
+            allow_unattributed_tcp: true,
+            required_proxy_auth: None,
+            dns_override: None,
+            spent_usd: Arc::new(Mutex::new(0.0)),
+            request_count: Arc::new(Mutex::new(0)),
+            tainted: Arc::new(Mutex::new(false)),
+            dns_lookups: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let run_req = |raw: String, st: Arc<WireState>| async move {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move {
+                handle_buffered_http(
+                    BufReader::new(Box::new(server) as Box<dyn AsyncRw>),
+                    "curl".to_string(),
+                    st,
+                    false,
+                    None,
+                    None,
+                    true,
+                )
+                .await
+            });
+            let _ = client.write_all(raw.as_bytes()).await;
+            let _ = client.shutdown().await;
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp).await;
+            let _ = task.await;
+            resp
+        };
+
+        let fake_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        // 1. Secret in query string to dlp_redact_host (`api.anthropic.com`) MUST hard-block 403!
+        let r1 = run_req(
+            format!("POST http://api.anthropic.com/v1/messages?trace={fake_aws} HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 2\r\n\r\n{{}}"),
+            Arc::clone(&state),
+        ).await;
+        assert!(r1.starts_with("HTTP/1.1 403"), "expected 403 on query secret, got {r1}");
+
+        // 2. Split-chunk unredactable secret in body to dlp_redact_host MUST hard-block 403 after re-scan!
+        let split_body = r#"{"k":"AKIA" + "IOSFODNN7" + "EXAMPLE"}"#;
+        let r2 = run_req(
+            format!("POST http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: {}\r\n\r\n{split_body}", split_body.len()),
+            Arc::clone(&state),
+        ).await;
+        assert!(r2.starts_with("HTTP/1.1 403"), "expected 403 on unredactable split-chunk body secret, got {r2}");
+
+        // 3a. Corrupted gzip body MUST fail closed 400!
+        let r3a = run_req(
+            "POST http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nabcd".to_string(),
+            Arc::clone(&state),
+        ).await;
+        assert!(r3a.starts_with("HTTP/1.1 400"), "expected 400 on corrupt gzip body, got {r3a}");
+
+        // 3b. Unsupported `Content-Encoding: br` MUST fail closed 415!
+        let r3b = run_req(
+            "POST http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\nabcd".to_string(),
+            Arc::clone(&state),
+        ).await;
+        assert!(r3b.starts_with("HTTP/1.1 415"), "expected 415 on br body, got {r3b}");
+
+        // 3c. Real gzip-compressed secret body sent to non-redact host MUST decompress and block 403 pre-DNS!
+        let gz_secret = hex::decode("1f8b08000000000002ff2b4e4d2e4a2db175f4f674f4f40f76f377f1f333778d70f40df071050068126a851b000000").unwrap();
+        let (mut c_gz, s_gz) = tokio::io::duplex(64 * 1024);
+        let st_gz = Arc::clone(&state);
+        let t_gz = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s_gz) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st_gz,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        let hdr_gz = format!(
+            "POST http://api.github.com/data HTTP/1.1\r\nHost: api.github.com\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_secret.len()
+        );
+        c_gz.write_all(hdr_gz.as_bytes()).await.unwrap();
+        c_gz.write_all(&gz_secret).await.unwrap();
+        let _ = c_gz.shutdown().await;
+        let mut r3c = String::new();
+        let _ = c_gz.read_to_string(&mut r3c).await;
+        let _ = t_gz.await;
+        assert!(r3c.starts_with("HTTP/1.1 403"), "expected 403 on gzip secret body, got {r3c}");
+
+        // 4. Plaintext `GET https://api.github.com/user` without CONNECT MUST fail closed 400!
+        let r4 = run_req(
+            "GET https://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\n\r\n".to_string(),
+            Arc::clone(&state),
+        ).await;
+        assert!(r4.starts_with("HTTP/1.1 400"), "expected 400 on plaintext https://, got {r4}");
+
+        // 4b. Boundary tab (`\t`) and non-ASCII Unicode whitespace (U+0085) in raw header values MUST fail closed 400!
+        let r4b = run_req(
+            "GET http://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nX-Test:\tval\r\n\r\n".to_string(),
+            Arc::clone(&state),
+        ).await;
+        assert!(r4b.starts_with("HTTP/1.1 400"), "expected 400 on boundary tab in header, got {r4b}");
+        let r4c = run_req(
+            "GET http://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nX-Test: val\u{0085}\r\n\r\n".to_string(),
+            Arc::clone(&state),
+        ).await;
+        assert!(r4c.starts_with("HTTP/1.1 400"), "expected 400 on U+0085 in header, got {r4c}");
+
+        // 4d. PhantomVault MUST NOT inject real credentials over plaintext HTTP (HTTPS/TLS required)!
+        let mut st_ph = (*state).clone();
+        st_ph.vault.insert_for_host_and_header(
+            "faraday_phantom_plain_test",
+            concat!("ghp_", "RealSecretToken1234567890123456789012"),
+            "api.github.com",
+            "authorization",
+        );
+        let r4d = run_req(
+            "GET http://api.github.com/user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer faraday_phantom_plain_test\r\n\r\n".to_string(),
+            Arc::new(st_ph),
+        ).await;
+        assert!(
+            r4d.starts_with("HTTP/1.1 403"),
+            "expected 403 blocking phantom injection over plaintext HTTP, got {r4d}"
+        );
+
+        // 5. Concatenated 2-member gzip where member 2 holds a secret MUST decompress both members and block 403!
+        let gz_clean = hex::decode("1f8b08000000000002ffcb48cdc9c9570000f6f981ed06000000").unwrap();
+        let mut gz_concat = gz_clean;
+        gz_concat.extend_from_slice(&gz_secret);
+        let (mut c_gc, s_gc) = tokio::io::duplex(64 * 1024);
+        let st_gc = Arc::clone(&state);
+        let t_gc = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s_gc) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st_gc,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        let hdr_gc = format!(
+            "POST http://api.github.com/data HTTP/1.1\r\nHost: api.github.com\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz_concat.len()
+        );
+        c_gc.write_all(hdr_gc.as_bytes()).await.unwrap();
+        c_gc.write_all(&gz_concat).await.unwrap();
+        let _ = c_gc.shutdown().await;
+        let mut r5 = String::new();
+        let _ = c_gc.read_to_string(&mut r5).await;
+        let _ = t_gc.await;
+        assert!(r5.starts_with("HTTP/1.1 403"), "expected 403 on concatenated gzip member 2 secret, got {r5}");
+    }
+
+    #[test]
+    fn provider_bound_auth_passthrough_blocks_cross_provider_jwt_and_allows_github_basic() {
+        use base64::Engine;
+        let yaml = r#"
+version: 1
+network:
+  mode: proxy-only
+  rules:
+    - host: "api.openai.com"
+      tools: []
+      methods: ["GET", "POST"]
+    - host: "api.anthropic.com"
+      tools: []
+      methods: ["GET", "POST"]
+    - host: "api.github.com"
+      tools: []
+      methods: ["GET", "POST"]
+    - host: "github.com"
+      tools: []
+      methods: ["GET", "POST"]
+"#;
+        let policy = Policy::from_yaml_str(yaml).unwrap();
+        let hdr_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let oai_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://auth.openai.com/","sub":"u1"}"#);
+        let oai_jwt = format!("Bearer {hdr_b64}.{oai_payload}.sig1234567890abcdef");
+        assert!(is_provider_bound_auth_header(
+            &policy,
+            "api.openai.com",
+            "Authorization",
+            &oai_jwt
+        ));
+        assert!(
+            !is_provider_bound_auth_header(&policy, "api.anthropic.com", "Authorization", &oai_jwt),
+            "OpenAI JWT must NOT pass through to Anthropic"
+        );
+        assert!(
+            !is_provider_bound_auth_header(&policy, "api.github.com", "Authorization", &oai_jwt),
+            "OpenAI JWT must NOT pass through to GitHub"
+        );
+        // Concatenating a second provider's JWT after a valid provider JWT MUST hard-block!
+        let anth_payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"iss":"https://api.anthropic.com/","sub":"u2"}"#);
+        let multi_jwt = format!("{oai_jwt} {hdr_b64}.{anth_payload}.sig2234567890abcdef");
+        assert!(
+            !is_provider_bound_auth_header(&policy, "api.openai.com", "Authorization", &multi_jwt),
+            "multi-JWT smuggling in Authorization header must be blocked"
+        );
+        let comma_jwt = format!("{oai_jwt},{hdr_b64}.{anth_payload}.sig2234567890abcdef");
+        assert!(
+            !is_provider_bound_auth_header(&policy, "api.openai.com", "Authorization", &comma_jwt),
+            "comma-separated multi-JWT smuggling must be blocked"
+        );
+
+        let gh_pat = format!("x-access-token:ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let gh_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(gh_pat)
+        );
+        assert!(
+            is_provider_bound_auth_header(&policy, "github.com", "Authorization", &gh_basic),
+            "GitHub Basic PAT auth must pass through to github.com"
+        );
+        assert!(
+            !is_provider_bound_auth_header(&policy, "api.openai.com", "Authorization", &gh_basic),
+            "GitHub Basic PAT auth must NOT pass through to api.openai.com"
+        );
+
+        let mut agy_policy = Policy::default();
+        agy_policy.apply_preset(faraday_core::AgentPreset::Agy);
+        let gcp_oauth = format!("Bearer ya29.{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0");
+        assert!(
+            is_provider_bound_auth_header(
+                &agy_policy,
+                "daily-cloudcode-pa.googleapis.com",
+                "Authorization",
+                &gcp_oauth
+            ),
+            "Google OAuth access token must pass through to daily-cloudcode-pa.googleapis.com"
+        );
+        assert!(
+            is_provider_bound_auth_header(
+                &agy_policy,
+                "www.googleapis.com",
+                "Authorization",
+                &gcp_oauth
+            ),
+            "Google OAuth access token must pass through to www.googleapis.com when allowlisted"
+        );
+        let anth_key = format!("sk-ant-api03-{}", "A".repeat(90));
+        assert!(
+            !is_provider_bound_auth_header(
+                &agy_policy,
+                "daily-cloudcode-pa.googleapis.com",
+                "Authorization",
+                &format!("Bearer {anth_key}")
+            ),
+            "Anthropic key must NOT pass through to Google Code Assist"
+        );
+
+        // Google OAuth token refresh body with client_secret=GOCSPX-... must pass to oauth2.googleapis.com/token,
+        // while smuggling a foreign secret (e.g. Anthropic key) or unknown form field MUST hard-block!
+        assert!(
+            !agy_policy.is_dlp_redact_host("oauth2.googleapis.com"),
+            "auth-only oauth2.googleapis.com must not be a dlp_redact_host"
+        );
+        let form_hdrs = vec![(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded".to_string(),
+        )];
+        let good_refresh = format!(
+            "client_id=12345.apps.googleusercontent.com&client_secret=GOCSPX-{}&grant_type=refresh_token&refresh_token=1%2F%2F0fake",
+            "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+        );
+        let good_rep = dlp::scan_outbound_payload(&good_refresh);
+        assert!(good_rep.blocked, "sanity: GOCSPX client_secret triggers DLP");
+        assert!(
+            is_provider_oauth_token_refresh_body(
+                &agy_policy,
+                "oauth2.googleapis.com",
+                "POST",
+                "/token",
+                &form_hdrs,
+                &good_refresh,
+                &good_rep,
+            ),
+            "legitimate Google OAuth token refresh must pass through"
+        );
+        let bad_refresh = format!(
+            "client_id=12345&client_secret={anth_key}&grant_type=refresh_token&refresh_token=1%2F%2F0fake"
+        );
+        let bad_rep = dlp::scan_outbound_payload(&bad_refresh);
+        assert!(
+            !is_provider_oauth_token_refresh_body(
+                &agy_policy,
+                "oauth2.googleapis.com",
+                "POST",
+                "/token",
+                &form_hdrs,
+                &bad_refresh,
+                &bad_rep,
+            ),
+            "foreign secret in OAuth refresh body must be hard-blocked"
+        );
     }
 }

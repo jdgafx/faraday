@@ -240,8 +240,10 @@ exit 0
         allow_hostname_only_connect: false,
         cost_per_request_usd: 0.01,
         allow_unattributed_tcp: false,
+        required_proxy_auth: None,
         dns_override: Some(dns_map),
         spent_usd: Arc::new(Mutex::new(0.0)),
+        request_count: Arc::new(Mutex::new(0)),
         tainted: Arc::new(Mutex::new(false)),
         dns_lookups: Arc::new(Mutex::new(Vec::new())),
     });

@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -47,6 +47,13 @@ pub struct InnerSpec {
     pub extra_ro_paths: Vec<PathBuf>,
     #[serde(default)]
     pub extra_rw_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub workspace_read_only: bool,
+    /// Pinned `(relative_subpath, st_dev, st_ino)` for `workspace.allow_write` RW bind-mounts,
+    /// re-verified via `openat(..., O_NOFOLLOW)` + `/proc/self/mountinfo` inside `_exec-inner`
+    /// before launching the agent to eliminate pathname TOCTOU symlink-swap races.
+    #[serde(default)]
+    pub allowed_write_inodes: Vec<(String, u64, u64)>,
 }
 
 static TERM_SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
@@ -110,13 +117,44 @@ fn is_pid_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+fn ensure_owned_private_dir(dir: &Path) -> Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(FaradayError::Io(e)),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing non-directory or symlink stub coordination path '{}'",
+            dir.display()
+        )));
+    }
+    let my_uid = unsafe { libc::getuid() };
+    if meta.uid() != my_uid {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing stub coordination dir '{}' owned by uid {} (expected {my_uid})",
+            dir.display(),
+            meta.uid()
+        )));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to chmod 0700 stub coordination dir '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    Ok(())
+}
+
 fn with_stub_lock<T, F: FnOnce() -> Result<T>>(coord_dir: &Path, f: F) -> Result<T> {
-    fs::create_dir_all(coord_dir)?;
-    let _ = fs::set_permissions(coord_dir, fs::Permissions::from_mode(0o700));
+    ensure_owned_private_dir(coord_dir)?;
     let lock_file = fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
         .open(coord_dir.join("lock"))?;
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
@@ -151,6 +189,17 @@ fn prune_dead_pids(coord_dir: &Path) -> usize {
     alive
 }
 
+fn read_manifest_stubs(coord_dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let manifest = coord_dir.join("stubs.manifest");
+    fs::read_to_string(&manifest)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn cleanup_manifest_stubs(coord_dir: &Path) {
     let manifest = coord_dir.join("stubs.manifest");
     if let Ok(raw) = fs::read_to_string(&manifest) {
@@ -180,6 +229,7 @@ fn cleanup_manifest_stubs(coord_dir: &Path) {
 struct StubGuard {
     coord_dir: PathBuf,
     pid_file: PathBuf,
+    cleaned: bool,
 }
 
 impl StubGuard {
@@ -190,12 +240,20 @@ impl StubGuard {
             if prune_dead_pids(&coord_dir) == 0 {
                 cleanup_manifest_stubs(&coord_dir);
             }
-            fs::write(&pid_file, b"active")?;
+            let mut pf = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&pid_file)?;
+            pf.write_all(b"active")?;
             Ok(())
         })?;
         Ok(Self {
             coord_dir,
             pid_file,
+            cleaned: false,
         })
     }
 
@@ -207,15 +265,62 @@ impl StubGuard {
             let mut f = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
                 .open(&manifest)?;
             writeln!(f, "{line}")?;
         }
         Ok(())
     }
+
+    /// Release this session's PID under `with_stub_lock`, clean up stubs if this was the last
+    /// active session, and run `post_check` with the set of any still-active manifest stubs
+    /// held by concurrent peer sessions (so we never false-positive or quarantine peer stubs).
+    fn finish_and_check<F>(&mut self, post_check: F) -> Result<()>
+    where
+        F: FnOnce(&std::collections::BTreeSet<PathBuf>) -> Result<()>,
+    {
+        if self.cleaned {
+            return Ok(());
+        }
+        self.cleaned = true;
+        with_stub_lock(&self.coord_dir, || {
+            let _ = fs::remove_file(&self.pid_file);
+            if prune_dead_pids(&self.coord_dir) == 0 {
+                cleanup_manifest_stubs(&self.coord_dir);
+            }
+            let active_stubs = read_manifest_stubs(&self.coord_dir);
+            post_check(&active_stubs)
+        })
+    }
+}
+
+/// Run `f` under the workspace's `StubGuard` lock with the exact set of currently active
+/// manifest stub paths (canonicalized under `workspace_root`) held by live peer sessions.
+/// Prevents CLI post-run nested-Git / secret-file quarantine from clobbering active peer stubs.
+pub fn with_workspace_active_stubs<T, F>(workspace_root: &Path, f: F) -> Result<T>
+where
+    F: FnOnce(&std::collections::BTreeSet<PathBuf>) -> Result<T>,
+{
+    let canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let coord_dir = stub_coord_dir(&canon);
+    with_stub_lock(&coord_dir, || {
+        if prune_dead_pids(&coord_dir) == 0 {
+            cleanup_manifest_stubs(&coord_dir);
+        }
+        let active_stubs = read_manifest_stubs(&coord_dir);
+        f(&active_stubs)
+    })
 }
 
 impl Drop for StubGuard {
     fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
         let _ = with_stub_lock(&self.coord_dir, || {
             let _ = fs::remove_file(&self.pid_file);
             if prune_dead_pids(&self.coord_dir) == 0 {
@@ -239,10 +344,18 @@ pub const BLOCKED_SYSCALL_NAMES: &[&str] = &[
     "mount",
     "umount2",
     "pivot_root",
+    "open_tree",
+    "move_mount",
+    "fsopen",
+    "fsconfig",
+    "fsmount",
+    "fspick",
+    "mount_setattr",
     "unshare",
     "setns",
     "bpf",
     "kexec_load",
+    "kexec_file_load",
     "userfaultfd",
     "perf_event_open",
     "clone(CLONE_NEWUSER)",
@@ -359,14 +472,22 @@ fn build_repo_deny_globset(policy: &Policy) -> Result<GlobSet> {
 }
 
 /// Recursively collect existing repo-relative files matching `deny_read_write` patterns.
-fn find_masked_repo_files(workspace: &Path, globset: &GlobSet) -> Vec<PathBuf> {
+fn find_masked_repo_files(workspace: &Path, globset: &GlobSet) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut matches = Vec::new();
-    walk_repo(workspace, workspace, globset, &mut matches);
+    let mut symlink_matches = Vec::new();
+    walk_repo(workspace, workspace, globset, &mut matches, &mut symlink_matches);
     matches.sort();
-    matches
+    symlink_matches.sort();
+    (matches, symlink_matches)
 }
 
-fn walk_repo(root: &Path, dir: &Path, globset: &GlobSet, out: &mut Vec<PathBuf>) {
+fn walk_repo(
+    root: &Path,
+    dir: &Path,
+    globset: &GlobSet,
+    out: &mut Vec<PathBuf>,
+    symlinks: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -390,13 +511,14 @@ fn walk_repo(root: &Path, dir: &Path, globset: &GlobSet, out: &mut Vec<PathBuf>)
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if globset.is_match(rel)
-            && (ft.is_file() || ft.is_symlink())
-            && !is_safe_env_template(&name_str)
-        {
-            out.push(path);
+        if globset.is_match(rel) && !is_safe_env_template(&name_str) {
+            if ft.is_symlink() {
+                symlinks.push(path);
+            } else if ft.is_file() {
+                out.push(path);
+            }
         } else if ft.is_dir() {
-            walk_repo(root, &path, globset, out);
+            walk_repo(root, &path, globset, out, symlinks);
         }
     }
 }
@@ -404,11 +526,350 @@ fn walk_repo(root: &Path, dir: &Path, globset: &GlobSet, out: &mut Vec<PathBuf>)
 fn looks_like_file_subpath(sub: &str) -> bool {
     matches!(
         sub,
-        ".git/config" | ".envrc" | ".mcp.json" | ".gitignore"
+        ".git/config"
+            | ".git/config.worktree"
+            | ".gitmodules"
+            | ".gitattributes"
+            | ".cargo/config"
+            | ".clinerules"
+            | ".cursorrules"
+            | ".windsurfrules"
+            | ".envrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".mcp.json"
+            | ".gitignore"
     ) || sub.ends_with(".json")
         || sub.ends_with(".toml")
         || sub.ends_with(".yaml")
         || sub.ends_with(".yml")
+}
+
+/// Validate a workspace-relative `read_only_subpath` component-by-component without following
+/// symlinks, ensuring no `..`/root escape and no symlinked intermediate parent escapes `workspace_root`.
+fn validate_and_resolve_subpath_no_symlink(workspace_root: &Path, sub: &str) -> Result<PathBuf> {
+    let rel = Path::new(sub);
+    let mut cur = workspace_root.to_path_buf();
+    let mut saw_component = false;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                saw_component = true;
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(FaradayError::fail_closed(format!(
+                                "refusing symlink component '{}' while resolving protected subpath '{sub}'",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(FaradayError::Io(e)),
+                }
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(FaradayError::fail_closed(format!(
+                    "protected subpath '{sub}' escapes workspace root"
+                )));
+            }
+        }
+    }
+    if !saw_component {
+        return Err(FaradayError::fail_closed(format!(
+            "protected subpath '{sub}' is empty"
+        )));
+    }
+    Ok(cur)
+}
+
+/// Race-free `openat`/`mkdirat` + `O_NOFOLLOW` resolver & inode pinner for `workspace.allow_write`:
+/// traverses every component from `workspace_root` via dir-fds without following symlinks,
+/// creates nonexistent directories atomically with `mkdirat`, pins the final target inode as an
+/// `OwnedFd` (passed to `bwrap --bind /proc/self/fd/<fd> <dest>`), and returns `(abs, rel, fd, dev, ino)`
+/// so `_exec-inner` can also verify the mounted inode & mountpoint before starting the agent.
+fn resolve_and_pin_allow_write_subpath(
+    workspace_root: &Path,
+    sub: &str,
+    stub_guard: &mut StubGuard,
+) -> Result<(PathBuf, String, std::os::unix::io::OwnedFd, u64, u64)> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let rel_path = Path::new(sub);
+    let mut comps: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str().ok_or_else(|| {
+                    FaradayError::fail_closed(format!(
+                        "non-UTF8 component in workspace.allow_write '{sub}'"
+                    ))
+                })?;
+                comps.push(s.to_string());
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(FaradayError::fail_closed(format!(
+                    "workspace.allow_write entry '{sub}' escapes workspace root"
+                )));
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err(FaradayError::fail_closed(format!(
+            "workspace.allow_write entry '{sub}' is empty"
+        )));
+    }
+
+    let ws_c = CString::new(workspace_root.as_os_str().as_bytes()).map_err(|e| {
+        FaradayError::fail_closed(format!("invalid workspace_root for allow_write: {e}"))
+    })?;
+    let root_fd_raw = unsafe {
+        libc::open(
+            ws_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd_raw < 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "failed to open workspace_root '{}' with O_NOFOLLOW: {}",
+            workspace_root.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd_raw) };
+    let mut cur_abs = workspace_root.to_path_buf();
+
+    // Traverse/create all intermediate parent directories strictly via `openat`/`mkdirat` + `O_NOFOLLOW`.
+    for seg in &comps[..comps.len() - 1] {
+        cur_abs.push(seg);
+        let seg_c = CString::new(seg.as_bytes()).map_err(|e| {
+            FaradayError::fail_closed(format!("invalid allow_write segment '{seg}': {e}"))
+        })?;
+        let mut next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                seg_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), seg_c.as_ptr(), 0o755) };
+            if mk_rc == 0 {
+                let _ = with_stub_lock(&stub_guard.coord_dir, || stub_guard.record_created(&cur_abs));
+            } else if io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                return Err(FaradayError::fail_closed(format!(
+                    "mkdirat failed for workspace.allow_write parent '{}': {}",
+                    cur_abs.display(),
+                    io::Error::last_os_error()
+                )));
+            }
+            next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+        }
+        if next_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlink or inaccessible parent '{}' in workspace.allow_write '{sub}': {}",
+                cur_abs.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    // Open or create the final target component strictly via `openat(..., O_PATH | O_NOFOLLOW)`.
+    let last = &comps[comps.len() - 1];
+    cur_abs.push(last);
+    let last_c = CString::new(last.as_bytes()).map_err(|e| {
+        FaradayError::fail_closed(format!("invalid allow_write final segment '{last}': {e}"))
+    })?;
+    let mut final_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            last_c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if final_raw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), last_c.as_ptr(), 0o755) };
+        if mk_rc == 0 {
+            let _ = with_stub_lock(&stub_guard.coord_dir, || stub_guard.record_created(&cur_abs));
+        } else if io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return Err(FaradayError::fail_closed(format!(
+                "mkdirat failed for workspace.allow_write target '{}': {}",
+                cur_abs.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        final_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                last_c.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+    }
+    if final_raw < 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "failed to pin workspace.allow_write target '{}' with O_NOFOLLOW: {}",
+            cur_abs.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    let final_fd = unsafe { OwnedFd::from_raw_fd(final_raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(final_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "fstat failed on pinned workspace.allow_write target '{}': {}",
+            cur_abs.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing symlinked workspace.allow_write target '{}'",
+            cur_abs.display()
+        )));
+    }
+    let norm_rel = comps.join("/");
+    Ok((
+        cur_abs,
+        norm_rel,
+        final_fd,
+        st.st_dev as u64,
+        st.st_ino as u64,
+    ))
+}
+
+/// Verify inside `_exec-inner` (after `bwrap` finished setting up the private mount namespace,
+/// BEFORE spawning the agent) that every `workspace.allow_write` target resolves strictly with
+/// `O_NOFOLLOW` to its pinned `(st_dev, st_ino)` AND is an active mountpoint in `/proc/self/mountinfo`.
+fn verify_allow_write_inodes(
+    workspace_root: &Path,
+    expected: &[(String, u64, u64)],
+) -> Result<()> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to read /proc/self/mountinfo to verify allow_write mounts: {e}"
+        ))
+    })?;
+    let mount_points: std::collections::HashSet<String> = mountinfo
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(4).map(String::from))
+        .collect();
+
+    let ws_c = CString::new(workspace_root.as_os_str().as_bytes()).map_err(|e| {
+        FaradayError::fail_closed(format!("invalid workspace_root in _exec-inner: {e}"))
+    })?;
+    let root_raw = unsafe {
+        libc::open(
+            ws_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "failed to open workspace_root '{}' in _exec-inner: {}",
+            workspace_root.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for (rel, exp_dev, exp_ino) in expected {
+        let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if comps.is_empty() {
+            return Err(FaradayError::fail_closed(
+                "empty allow_write relative path in _exec-inner",
+            ));
+        }
+        let mut cur_fd_owned: Option<OwnedFd> = None;
+        for seg in &comps[..comps.len() - 1] {
+            let parent_fd = cur_fd_owned
+                .as_ref()
+                .map(|f| f.as_raw_fd())
+                .unwrap_or_else(|| root_fd.as_raw_fd());
+            let seg_c = CString::new(seg.as_bytes()).map_err(|e| {
+                FaradayError::fail_closed(format!("invalid allow_write component '{seg}': {e}"))
+            })?;
+            let next_raw = unsafe {
+                libc::openat(
+                    parent_fd,
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err(FaradayError::fail_closed(format!(
+                    "TOCTOU/symlink violation verifying allow_write parent '{rel}': {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            cur_fd_owned = Some(unsafe { OwnedFd::from_raw_fd(next_raw) });
+        }
+        let parent_fd = cur_fd_owned
+            .as_ref()
+            .map(|f| f.as_raw_fd())
+            .unwrap_or_else(|| root_fd.as_raw_fd());
+        let last_c = CString::new(comps[comps.len() - 1].as_bytes()).map_err(|e| {
+            FaradayError::fail_closed(format!("invalid allow_write target '{rel}': {e}"))
+        })?;
+        let final_raw = unsafe {
+            libc::openat(
+                parent_fd,
+                last_c.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if final_raw < 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "TOCTOU/symlink violation verifying allow_write target '{rel}': {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let final_fd = unsafe { OwnedFd::from_raw_fd(final_raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(final_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(FaradayError::fail_closed(format!(
+                "fstat failed verifying allow_write target '{rel}': {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(FaradayError::fail_closed(format!(
+                "TOCTOU symlink detected at workspace.allow_write target '{rel}'"
+            )));
+        }
+        if (st.st_dev as u64) != *exp_dev || (st.st_ino as u64) != *exp_ino {
+            return Err(FaradayError::fail_closed(format!(
+                "TOCTOU inode mismatch at workspace.allow_write target '{rel}' (expected {exp_dev}:{exp_ino}, got {}:{})",
+                st.st_dev, st.st_ino
+            )));
+        }
+        let abs_str = workspace_root.join(rel).display().to_string();
+        if !mount_points.contains(&abs_str) {
+            return Err(FaradayError::fail_closed(format!(
+                "workspace.allow_write target '{abs_str}' is not an active bind mountpoint in /proc/self/mountinfo"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Generate a dry-run report without launching the target process.
@@ -420,7 +881,8 @@ pub fn build_dry_run_report(
     let bwrap = find_bwrap()?;
     let landlock_abi = probe_landlock_abi().ok();
     let globset = build_repo_deny_globset(policy)?;
-    let masked: Vec<String> = find_masked_repo_files(workspace_root, &globset)
+    let (masked_paths, _) = find_masked_repo_files(workspace_root, &globset);
+    let masked: Vec<String> = masked_paths
         .into_iter()
         .filter_map(|p| p.strip_prefix(workspace_root).ok().map(|r| r.display().to_string()))
         .collect();
@@ -450,15 +912,96 @@ pub fn build_dry_run_report(
 /// Discover standard read-only toolchain directories on the host (`/nix`, `~/.local/bin`,
 /// `~/.cargo/bin`, `~/.rustup`, `~/.nvm`, `~/.bun`, etc.) plus the resolved parent directory
 /// of the target agent binary so real agents & compilers can execute inside the cage.
+/// Every candidate is canonicalized and strictly validated against sensitive host roots and
+/// secret directories so symlinks or commands under `/tmp` / `$HOME` can NEVER expose host secrets.
 fn discover_ro_toolchains(
     home_dir: &Path,
     workspace_root: &Path,
     command: &[String],
 ) -> Vec<PathBuf> {
+    let home_canon = home_dir.canonicalize().unwrap_or_else(|_| home_dir.to_path_buf());
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let faraday_home_canon = faraday_core::resolve_faraday_home(None)
+        .ok()
+        .map(|p| p.canonicalize().unwrap_or(p));
+
+    let sensitive_home_dirs: Vec<PathBuf> = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".faraday",
+        ".config/gcloud",
+        ".config/gh",
+        ".config/hub",
+        ".config/stripe",
+        ".config/openai",
+        ".config/anthropic",
+        ".config/ndai",
+        ".netrc",
+        ".git-credentials",
+    ]
+    .iter()
+    .flat_map(|rel| {
+        let p = home_canon.join(rel);
+        let mut v = vec![p.clone()];
+        if let Ok(c) = p.canonicalize() {
+            v.push(c);
+        }
+        v
+    })
+    .collect();
+
+    let is_safe_ro_toolchain_dir = |canon: &Path| -> bool {
+        if !canon.is_dir() {
+            return false;
+        }
+        if canon == home_canon || home_canon.starts_with(canon) {
+            return false;
+        }
+        if canon.starts_with(&ws_canon) || ws_canon.starts_with(canon) {
+            return false;
+        }
+        // Never bind-mount host /tmp, /var/tmp, /etc, /run, /dev, /proc, /sys, /root, /home, or /
+        for forbidden_prefix in [
+            "/tmp", "/var/tmp", "/etc", "/run", "/dev", "/proc", "/sys", "/root",
+        ] {
+            let fp = Path::new(forbidden_prefix);
+            if canon == fp || canon.starts_with(fp) || fp.starts_with(canon) {
+                return false;
+            }
+        }
+        for exact_forbidden in ["/", "/var", "/home", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"] {
+            if canon == Path::new(exact_forbidden) {
+                return false;
+            }
+        }
+        if let Some(ref fh) = faraday_home_canon {
+            if canon.starts_with(fh) || fh.starts_with(canon) {
+                return false;
+            }
+        }
+        for sens in &sensitive_home_dirs {
+            if canon.starts_with(sens) || sens.starts_with(canon) {
+                return false;
+            }
+        }
+        true
+    };
+
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_if_exists = |p: PathBuf| {
-        if p.is_dir() && p != home_dir && !p.starts_with(workspace_root) && !dirs.contains(&p) {
-            dirs.push(p);
+        let Ok(canon) = p.canonicalize() else {
+            return;
+        };
+        if !is_safe_ro_toolchain_dir(&canon) {
+            return;
+        }
+        if !dirs.contains(&canon) {
+            dirs.push(canon);
         }
     };
 
@@ -466,6 +1009,11 @@ fn discover_ro_toolchains(
     for rel in [
         ".local/bin",
         ".local/share/mise",
+        ".local/share/uv",
+        ".local/share/fnm",
+        ".local/share/pnpm",
+        ".opencode/bin",
+        ".claude/local",
         ".cargo/bin",
         ".rustup",
         ".nvm",
@@ -476,7 +1024,7 @@ fn discover_ro_toolchains(
         ".npm-global",
         "go/bin",
     ] {
-        push_if_exists(home_dir.join(rel));
+        push_if_exists(home_canon.join(rel));
     }
 
     if let Some(cmd0) = command.first() {
@@ -508,17 +1056,253 @@ fn discover_ro_toolchains(
     dirs
 }
 
-/// If `workspace_root` is a git worktree (`.git` is a regular file with `gitdir: ...`),
-/// return `(gitdir, commondir)` so git operations work inside the cage while keeping
-/// `<commondir>/config` and `<commondir>/hooks` read-only.
-fn discover_git_worktree_dirs(workspace_root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
-    let dot_git = workspace_root.join(".git");
-    if !dot_git.is_file() {
-        return None;
+/// Validate that a candidate git metadata directory (`gitdir` or `commondir`) is genuine git
+/// metadata and does not overlap with `$HOME`, `$FARADAY_HOME`, `deny_read_write`, or system roots.
+fn validate_git_meta_dir(
+    dir: &Path,
+    require_objects_and_refs: bool,
+    workspace_root: &Path,
+    home_dir: &Path,
+    policy: &Policy,
+) -> Result<()> {
+    let home_canon = home_dir.canonicalize().unwrap_or_else(|_| home_dir.to_path_buf());
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+
+    if !dir.is_dir() {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing non-directory git metadata path '{}'",
+            dir.display()
+        )));
     }
-    let raw = fs::read_to_string(&dot_git).ok()?;
-    let gitdir_str = raw.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
-    let gitdir = {
+    // Never allow mounting /, /tmp, /etc, /usr, /var, /run, $HOME, or any ancestor of $HOME or workspace.
+    for forbidden_root in ["/", "/tmp", "/etc", "/usr", "/var", "/run", "/dev", "/proc", "/sys"] {
+        if dir == Path::new(forbidden_root) {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing git metadata path '{}' pointing to system root",
+                dir.display()
+            )));
+        }
+    }
+    // Never allow mounting $HOME, any ancestor of $HOME, or any host $HOME descendant outside
+    // the workspace itself (prevents a malicious `.git` gitdir from mounting another host $HOME
+    // directory or private repository read-write inside the cage).
+    if dir == home_canon
+        || home_canon.starts_with(dir)
+        || (dir.starts_with(&home_canon) && !dir.starts_with(&ws_canon))
+    {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing git metadata path '{}' overlapping host $HOME '{}'",
+            dir.display(),
+            home_canon.display()
+        )));
+    }
+    if ws_canon.starts_with(dir) {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing git metadata path '{}' containing workspace '{}'",
+            dir.display(),
+            ws_canon.display()
+        )));
+    }
+
+    // Reject overlap with FARADAY_HOME (env or default ~/.faraday)
+    let mut forbidden_overlaps: Vec<PathBuf> = vec![home_canon.join(".faraday")];
+    if let Ok(fh) = faraday_core::resolve_faraday_home(None) {
+        forbidden_overlaps.push(fh.canonicalize().unwrap_or(fh));
+    }
+    // Reject overlap with ALL deny_read_write entries (host `~/...`, absolute `/...`, AND
+    // relative workspace paths / glob patterns like `secrets`, `secrets/**`, `.env.*`, `*.pem`).
+    fn glob_matches(pattern: &str, text: &str) -> bool {
+        let (p, t) = (pattern.as_bytes(), text.as_bytes());
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_pi, mut star_ti) = (None, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    for pat in &policy.workspace.deny_read_write {
+        let trimmed = pat.trim().trim_end_matches("/**").trim_end_matches("/*");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_glob = trimmed.contains('*') || trimmed.contains('?');
+        let p = if let Some(rest) = trimmed.strip_prefix("~/") {
+            if !has_glob {
+                Some(home_canon.join(rest))
+            } else {
+                None
+            }
+        } else if trimmed == "~" {
+            Some(home_canon.clone())
+        } else if trimmed.starts_with('/') {
+            if !has_glob {
+                Some(PathBuf::from(trimmed))
+            } else {
+                None
+            }
+        } else if !has_glob {
+            let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            Some(ws_canon.join(rel))
+        } else {
+            // Static directory prefix before any wildcard (e.g. `secrets/*.key` -> `<ws>/secrets`)
+            let static_prefix = trimmed
+                .split(['*', '?'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            if !static_prefix.is_empty() && trimmed.contains('/') {
+                let rel = static_prefix.strip_prefix("./").unwrap_or(static_prefix);
+                Some(ws_canon.join(rel))
+            } else {
+                None
+            }
+        };
+        if let Some(raw_p) = p {
+            if let Ok(c) = raw_p.canonicalize() {
+                forbidden_overlaps.push(c);
+            }
+            forbidden_overlaps.push(raw_p);
+        }
+        if has_glob {
+            let rel_pat = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            let rel_dir = dir
+                .strip_prefix(&ws_canon)
+                .ok()
+                .map(|r| r.to_string_lossy().to_string());
+            let matched = rel_dir.as_deref().is_some_and(|r| glob_matches(rel_pat, r))
+                || dir.components().any(|c| {
+                    matches!(c, std::path::Component::Normal(n) if glob_matches(rel_pat, &n.to_string_lossy()))
+                });
+            if matched {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing git metadata path '{}' matching deny_read_write pattern '{}'",
+                    dir.display(),
+                    pat
+                )));
+            }
+        }
+    }
+    // Also reject overlap with protected host $HOME config/hook directories
+    for &(sub, _) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
+        let hp = home_canon.join(sub);
+        if let Ok(c) = hp.canonicalize() {
+            forbidden_overlaps.push(c);
+        }
+        forbidden_overlaps.push(hp);
+    }
+
+    for denied in &forbidden_overlaps {
+        if dir.starts_with(denied) || denied.starts_with(dir) {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing git metadata path '{}' overlapping protected host path '{}'",
+                dir.display(),
+                denied.display()
+            )));
+        }
+    }
+
+    // Structural git metadata check: must have non-symlink `HEAD` file, and either
+    // (`objects` + `refs` dirs) or (when !require_objects_and_refs) a non-symlink `commondir` file.
+    let head_meta = fs::symlink_metadata(dir.join("HEAD")).map_err(|_| {
+        FaradayError::fail_closed(format!(
+            "refusing git metadata dir '{}' missing HEAD file",
+            dir.display()
+        ))
+    })?;
+    if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing git metadata dir '{}' with invalid/symlink HEAD",
+            dir.display()
+        )));
+    }
+    let has_objects = fs::symlink_metadata(dir.join("objects"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let has_refs = fs::symlink_metadata(dir.join("refs"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let has_commondir = fs::symlink_metadata(dir.join("commondir"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    if require_objects_and_refs {
+        if !(has_objects && has_refs) {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing git commondir '{}' missing objects/ and refs/ directories",
+                dir.display()
+            )));
+        }
+    } else if !((has_objects && has_refs) || has_commondir) {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing gitdir '{}' missing valid git metadata (objects/refs or commondir)",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// If `workspace_root` is a git worktree (`.git` is a regular file with `gitdir: ...`),
+/// strictly validate and return `(gitdir, commondir)` so git operations work inside the cage
+/// while keeping `<commondir>/config`, `config.worktree`, and `<commondir>/hooks` read-only.
+/// Fails closed if `.git` is a symlink or points to non-git / sensitive host directories.
+fn discover_git_worktree_dirs(
+    workspace_root: &Path,
+    home_dir: &Path,
+    policy: &Policy,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
+    let dot_git = workspace_root.join(".git");
+    let meta = match fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(FaradayError::fail_closed(format!(
+                "failed to stat root .git '{}': {e}",
+                dot_git.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing symlinked root .git '{}' (potential gitdir escape)",
+            dot_git.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&dot_git).map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to read root .git file '{}': {e}",
+            dot_git.display()
+        ))
+    })?;
+    let gitdir_str = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            FaradayError::fail_closed(format!(
+                "root .git file '{}' does not contain a valid 'gitdir:' directive",
+                dot_git.display()
+            ))
+        })?;
+    let gitdir_raw = {
         let p = PathBuf::from(gitdir_str);
         if p.is_absolute() {
             p
@@ -526,23 +1310,117 @@ fn discover_git_worktree_dirs(workspace_root: &Path) -> Option<(PathBuf, Option<
             workspace_root.join(p)
         }
     };
-    let gitdir = gitdir.canonicalize().ok()?;
-    let commondir = fs::read_to_string(gitdir.join("commondir"))
-        .ok()
-        .and_then(|c| {
+    let gitdir = gitdir_raw.canonicalize().map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to canonicalize gitdir '{}': {e}",
+            gitdir_raw.display()
+        ))
+    })?;
+    validate_git_meta_dir(&gitdir, false, workspace_root, home_dir, policy)?;
+
+    // Require bidirectional ownership proof whenever `gitdir` is outside `workspace_root`
+    // so a malicious `.git` file cannot point to and mount an unrelated host repository RW.
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    if !gitdir.starts_with(&ws_canon) {
+        let dot_git_canon = dot_git
+            .canonicalize()
+            .unwrap_or_else(|_| ws_canon.join(".git"));
+        let worktree_backptr_ok = fs::symlink_metadata(gitdir.join("gitdir"))
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .and_then(|_| fs::read_to_string(gitdir.join("gitdir")).ok())
+            .and_then(|s| {
+                let p = PathBuf::from(s.trim());
+                let resolved = if p.is_absolute() { p } else { gitdir.join(p) };
+                resolved.canonicalize().ok()
+            })
+            .is_some_and(|back| back == dot_git_canon);
+
+        let submodule_backptr_ok = fs::symlink_metadata(gitdir.join("config"))
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .and_then(|_| fs::read_to_string(gitdir.join("config")).ok())
+            .and_then(|cfg| {
+                cfg.lines().find_map(|line| {
+                    let trimmed = line.trim();
+                    let rest = trimmed.strip_prefix("worktree")?;
+                    let rhs = rest.trim_start().strip_prefix('=')?.trim();
+                    if rhs.is_empty() {
+                        return None;
+                    }
+                    let p = PathBuf::from(rhs);
+                    let resolved = if p.is_absolute() { p } else { gitdir.join(p) };
+                    resolved.canonicalize().ok()
+                })
+            })
+            .is_some_and(|back| back == ws_canon);
+
+        if !worktree_backptr_ok && !submodule_backptr_ok {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing external gitdir '{}' lacking bidirectional worktree/submodule back-pointer to '{}'",
+                gitdir.display(),
+                ws_canon.display()
+            )));
+        }
+    }
+
+    let commondir_file = gitdir.join("commondir");
+    let commondir = match fs::symlink_metadata(&commondir_file) {
+        Ok(cm) => {
+            if cm.file_type().is_symlink() || !cm.is_file() {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing invalid/symlink commondir file '{}'",
+                    commondir_file.display()
+                )));
+            }
+            let c = fs::read_to_string(&commondir_file).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to read commondir file '{}': {e}",
+                    commondir_file.display()
+                ))
+            })?;
             let trimmed = c.trim();
             if trimmed.is_empty() {
-                None
-            } else {
-                let p = PathBuf::from(trimmed);
-                let joined = if p.is_absolute() { p } else { gitdir.join(p) };
-                joined.canonicalize().ok()
+                return Err(FaradayError::fail_closed(format!(
+                    "empty commondir file '{}'",
+                    commondir_file.display()
+                )));
             }
-        });
-    Some((gitdir, commondir))
+            let p = PathBuf::from(trimmed);
+            let joined = if p.is_absolute() { p } else { gitdir.join(p) };
+            let canon = joined.canonicalize().map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to canonicalize commondir '{}': {e}",
+                    joined.display()
+                ))
+            })?;
+            validate_git_meta_dir(&canon, true, workspace_root, home_dir, policy)?;
+            if !gitdir.starts_with(canon.join("worktrees"))
+                && !gitdir.starts_with(canon.join("modules"))
+            {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing commondir '{}' that is not the parent worktrees/modules repo of gitdir '{}'",
+                    canon.display(),
+                    gitdir.display()
+                )));
+            }
+            Some(canon)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(FaradayError::fail_closed(format!(
+                "failed to stat commondir '{}': {e}",
+                commondir_file.display()
+            )))
+        }
+    };
+    Ok(Some((gitdir, commondir)))
 }
 
 /// Execute `command` inside the full outer-process Linux Faraday sandbox.
+#[allow(clippy::too_many_arguments)]
 pub fn run_linux_sandbox(
     policy: &Policy,
     workspace_root: &Path,
@@ -568,9 +1446,8 @@ pub fn run_linux_sandbox(
 }
 
 /// Full Linux sandbox launcher supporting an optional persistent per-agent `$HOME` overlay
-/// (stored under `FARADAY_HOME/homes/<preset>`) and read-only host approvals directory
-/// (`/run/faraday/approvals`) so agents keep caches/settings cleanly without ever seeing
-/// real host `~/.ssh`, `~/.aws`, `~/.config/gcloud`, or `~/.kube`.
+/// (stored under `FARADAY_HOME/homes/<preset>`), read-only host approvals directory
+/// (`/run/faraday/approvals`), and host-mediated MCP control UDS (`/run/faraday/mcp_ctl/mcp.sock`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_linux_sandbox_with_home(
     policy: &Policy,
@@ -580,9 +1457,194 @@ pub fn run_linux_sandbox_with_home(
     wire_sock_path: Option<&Path>,
     bridge_hmac_key_hex: &str,
     ssl_cert_file: Option<&Path>,
-    mut extra_env: Vec<(String, String)>,
+    extra_env: Vec<(String, String)>,
     sandbox_home_overlay: Option<&Path>,
     approvals_dir: Option<&Path>,
+) -> Result<i32> {
+    run_linux_sandbox_full(
+        policy,
+        workspace_root,
+        command,
+        allow_test_edits,
+        wire_sock_path,
+        bridge_hmac_key_hex,
+        ssl_cert_file,
+        extra_env,
+        sandbox_home_overlay,
+        approvals_dir,
+        None,
+    )
+}
+
+/// Validate and safely create (without following symlinks) a sandbox/login `$HOME` overlay,
+/// returning its canonical path only after verifying it is not a symlink, does not escape its
+/// parent directory, and does not overlap host `$HOME` or host credential directories.
+fn ensure_safe_overlay_path(overlay: &Path, host_home: &Path) -> Result<PathBuf> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(parent) = overlay.parent() else {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing root path as sandbox overlay '{}'",
+            overlay.display()
+        )));
+    };
+    let Some(leaf) = overlay.file_name() else {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing overlay path without leaf name '{}'",
+            overlay.display()
+        )));
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing symlinked overlay parent '{}'",
+                parent.display()
+            )));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(FaradayError::fail_closed(format!(
+                "overlay parent '{}' is not a directory",
+                parent.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(gp) = parent.parent() {
+                if let Ok(gm) = fs::symlink_metadata(gp) {
+                    if gm.file_type().is_symlink() {
+                        return Err(FaradayError::fail_closed(format!(
+                            "refusing symlinked overlay ancestor '{}'",
+                            gp.display()
+                        )));
+                    }
+                }
+            }
+            fs::create_dir_all(parent).map_err(|err| {
+                FaradayError::fail_closed(format!(
+                    "failed to create overlay parent '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        Err(e) => {
+            return Err(FaradayError::fail_closed(format!(
+                "failed to inspect overlay parent '{}': {e}",
+                parent.display()
+            )));
+        }
+    }
+
+    let parent_c = CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| FaradayError::fail_closed("NUL byte in overlay parent path"))?;
+    let parent_raw = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if parent_raw < 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing symlinked or invalid overlay parent '{}': {}",
+            parent.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let parent_fd = unsafe { OwnedFd::from_raw_fd(parent_raw) };
+
+    let leaf_c = CString::new(leaf.as_bytes())
+        .map_err(|_| FaradayError::fail_closed("NUL byte in overlay name"))?;
+    let mk = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), 0o700) };
+    if mk != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(FaradayError::fail_closed(format!(
+                "failed to create sandbox overlay '{}': {err}",
+                overlay.display()
+            )));
+        }
+    }
+    let ov_raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            leaf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if ov_raw < 0 {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing symlinked or non-directory sandbox overlay '{}': {}",
+            overlay.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let ov_fd = unsafe { OwnedFd::from_raw_fd(ov_raw) };
+    let _ = unsafe { libc::fchmod(ov_fd.as_raw_fd(), 0o700) };
+
+    let parent_canon = parent.canonicalize().map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to canonicalize overlay parent '{}': {e}",
+            parent.display()
+        ))
+    })?;
+    let overlay_canon = overlay.canonicalize().map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to canonicalize sandbox overlay '{}': {e}",
+            overlay.display()
+        ))
+    })?;
+    if !overlay_canon.starts_with(&parent_canon) || overlay_canon == parent_canon {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing sandbox overlay '{}' escaping parent '{}'",
+            overlay_canon.display(),
+            parent_canon.display()
+        )));
+    }
+    let host_home_canon = host_home.canonicalize().unwrap_or_else(|_| host_home.to_path_buf());
+    if overlay_canon == host_home_canon || host_home_canon.starts_with(&overlay_canon) {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing sandbox overlay '{}' overlapping host $HOME '{}'",
+            overlay_canon.display(),
+            host_home_canon.display()
+        )));
+    }
+    for secret_rel in [
+        ".ssh",
+        ".aws",
+        ".config/gcloud",
+        ".kube",
+        ".docker",
+        ".gnupg",
+        ".azure",
+        ".config/gh",
+        ".local/share/keyrings",
+    ] {
+        let sp = host_home_canon.join(secret_rel);
+        if overlay_canon.starts_with(&sp) || sp.starts_with(&overlay_canon) {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing sandbox overlay '{}' overlapping host secret directory '{}'",
+                overlay_canon.display(),
+                sp.display()
+            )));
+        }
+    }
+    Ok(overlay_canon)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_linux_sandbox_full(
+    policy: &Policy,
+    workspace_root: &Path,
+    command: &[String],
+    allow_test_edits: bool,
+    wire_sock_path: Option<&Path>,
+    bridge_hmac_key_hex: &str,
+    ssl_cert_file: Option<&Path>,
+    extra_env: Vec<(String, String)>,
+    sandbox_home_overlay: Option<&Path>,
+    approvals_dir: Option<&Path>,
+    mcp_ctl_sock_path: Option<&Path>,
 ) -> Result<i32> {
     if command.is_empty() {
         return Err(FaradayError::fail_closed("no command specified"));
@@ -598,18 +1660,40 @@ pub fn run_linux_sandbox_with_home(
         .map(PathBuf::from)
         .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
 
-    if let Some(overlay) = sandbox_home_overlay {
-        fs::create_dir_all(overlay).map_err(|e| {
-            FaradayError::fail_closed(format!(
-                "failed to create sandbox home overlay '{}': {e}",
-                overlay.display()
-            ))
-        })?;
-    }
+    // Canonicalize sandbox_home_overlay ONCE up front (rejecting symlinks & host-credential overlap)
+    // so StubGuard coordination, pre-run snapshots, stub creation, bwrap `--bind`, and post-run
+    // integrity checks all use the exact same verified directory.
+    let sandbox_home_overlay_canon: Option<PathBuf> = if let Some(overlay) = sandbox_home_overlay {
+        Some(ensure_safe_overlay_path(overlay, &home_dir)?)
+    } else {
+        None
+    };
+    let sandbox_home_overlay = sandbox_home_overlay_canon.as_deref();
 
     let ro_toolchains = discover_ro_toolchains(&home_dir, workspace_root, command);
-    let worktree_dirs = discover_git_worktree_dirs(workspace_root);
+    let worktree_dirs = discover_git_worktree_dirs(workspace_root, &home_dir, policy)?;
+
+    // Determine whether full workspace is writable (ONLY exact `["."]`) or RO root + RW subpaths.
+    let workspace_rw_all =
+        policy.workspace.allow_write.len() == 1 && policy.workspace.allow_write[0].trim() == ".";
+    let mut stub_guard = StubGuard::acquire(workspace_root)?;
+    let mut allowed_write_paths: Vec<PathBuf> = Vec::new();
+    let mut pinned_allow_write_fds: Vec<(PathBuf, std::os::unix::io::OwnedFd)> = Vec::new();
+    let mut allowed_write_inodes: Vec<(String, u64, u64)> = Vec::new();
+    if !workspace_rw_all {
+        for sub in &policy.workspace.allow_write {
+            let (abs, norm_rel, fd, dev, ino) =
+                resolve_and_pin_allow_write_subpath(workspace_root, sub, &mut stub_guard)?;
+            allowed_write_paths.push(abs.clone());
+            pinned_allow_write_fds.push((abs, fd));
+            allowed_write_inodes.push((norm_rel, dev, ino));
+        }
+    }
+
     let mut extra_rw_paths: Vec<PathBuf> = vec![home_dir.clone()];
+    if !workspace_rw_all {
+        extra_rw_paths.extend(allowed_write_paths.iter().cloned());
+    }
     if let Some((ref gd, ref cd)) = worktree_dirs {
         extra_rw_paths.push(gd.clone());
         if let Some(c) = cd {
@@ -624,6 +1708,10 @@ pub fn run_linux_sandbox_with_home(
     let empty_ro_file = sentinel_dir.path().join("empty_ro_file");
     File::create(&empty_ro_file)?;
     fs::set_permissions(&empty_ro_file, fs::Permissions::from_mode(0o444))?;
+
+    let empty_ro_json = sentinel_dir.path().join("empty_ro_json");
+    fs::write(&empty_ro_json, "{}\n")?;
+    fs::set_permissions(&empty_ro_json, fs::Permissions::from_mode(0o444))?;
 
     let empty_ro_dir = sentinel_dir.path().join("empty_ro_dir");
     fs::create_dir_all(&empty_ro_dir)?;
@@ -651,15 +1739,6 @@ pub fn run_linux_sandbox_with_home(
         }
     }
 
-    if let Some(adir) = approvals_dir {
-        if adir.is_dir() {
-            extra_env.push((
-                "FARADAY_MCP_APPROVAL_DIR".to_string(),
-                sandbox_run_dir.join("approvals").display().to_string(),
-            ));
-        }
-    }
-
     let spec = InnerSpec {
         workspace_root: workspace_root.to_path_buf(),
         home_dir: home_dir.clone(),
@@ -677,6 +1756,8 @@ pub fn run_linux_sandbox_with_home(
         extra_env,
         extra_ro_paths: ro_toolchains.clone(),
         extra_rw_paths,
+        workspace_read_only: !workspace_rw_all,
+        allowed_write_inodes,
     };
     fs::write(
         &spec_host_path,
@@ -685,7 +1766,42 @@ pub fn run_linux_sandbox_with_home(
     )?;
     fs::set_permissions(&spec_host_path, fs::Permissions::from_mode(0o600))?;
 
-    let stub_guard = StubGuard::acquire(workspace_root)?;
+    let effective_ro_subpaths = policy.effective_read_only_subpaths(allow_test_edits);
+    let overlay_subpaths = crate::overlay_protected_subpath_strings();
+
+    // Use the already-acquired per-workspace StubGuard so pre-run snapshots run under
+    // `with_stub_lock` and ignore any active mount stubs belonging to concurrent peer sessions.
+    let (before_ro_digests, before_secret_digests) = with_stub_lock(&stub_guard.coord_dir, || {
+        let active_stubs = read_manifest_stubs(&stub_guard.coord_dir);
+        let ro = crate::snapshot_protected_subpaths_excluding(
+            workspace_root,
+            &effective_ro_subpaths,
+            &active_stubs,
+        );
+        let sec = crate::snapshot_workspace_secret_digests_for_policy(
+            workspace_root,
+            policy,
+            &active_stubs,
+        );
+        Ok((ro, sec))
+    })?;
+
+    let mut overlay_stub_guard = if let Some(overlay) = sandbox_home_overlay {
+        Some(StubGuard::acquire(overlay)?)
+    } else {
+        None
+    };
+    let before_overlay_digests = match (sandbox_home_overlay, &overlay_stub_guard) {
+        (Some(ov), Some(ov_guard)) => Some(with_stub_lock(&ov_guard.coord_dir, || {
+            let active_stubs = read_manifest_stubs(&ov_guard.coord_dir);
+            Ok(crate::snapshot_protected_subpaths_excluding(
+                ov,
+                &overlay_subpaths,
+                &active_stubs,
+            ))
+        })?),
+        _ => None,
+    };
 
     let mut cmd = Command::new(&bwrap);
     cmd.arg("--unshare-pid")
@@ -719,8 +1835,143 @@ pub fn run_linux_sandbox_with_home(
 
     // Bind non-secret host ~/.gitconfig read-only so `git commit` preserves author identity.
     let host_gitconfig = home_dir.join(".gitconfig");
-    if host_gitconfig.is_file() {
+    let bound_host_gitconfig = host_gitconfig.is_file();
+    if bound_host_gitconfig {
         cmd.arg("--ro-bind").arg(&host_gitconfig).arg(&host_gitconfig);
+    }
+
+    // Lock dangerous user-scope execution hooks & configs RO inside `$HOME` (persistent overlay or
+    // tmpfs) so a sandboxed session in an untrusted repo cannot poison `~/.claude/settings.json`,
+    // `~/.gemini/settings.json`, `~/.config/git`, `~/.cargo/config.toml`, `~/.npmrc`, or shell rc files
+    // used by `faraday login` or subsequent sessions in other repos.
+    if let (Some(overlay), Some(ref ov_guard)) = (sandbox_home_overlay, &overlay_stub_guard) {
+        let overlay_canon = overlay.canonicalize().map_err(|e| {
+            FaradayError::fail_closed(format!(
+                "failed to canonicalize $HOME overlay '{}': {e}",
+                overlay.display()
+            ))
+        })?;
+        with_stub_lock(&ov_guard.coord_dir, || {
+            let active_stubs = read_manifest_stubs(&ov_guard.coord_dir);
+            for &(sub, is_file) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
+                let host_target = validate_and_resolve_subpath_no_symlink(&overlay_canon, sub)?;
+                if sub == ".gitconfig" && bound_host_gitconfig {
+                    if fs::symlink_metadata(&host_target).is_err() {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&host_target)
+                        {
+                            Ok(_) => ov_guard.record_created(&host_target)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "failed to create $HOME overlay .gitconfig mountpoint stub '{}': {e}",
+                                    host_target.display()
+                                )));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mount_dst = home_dir.join(sub);
+                if let Ok(meta) = fs::symlink_metadata(&host_target) {
+                    if meta.is_file() && meta.len() == 0 && sub.ends_with(".json") {
+                        cmd.arg("--ro-bind").arg(&empty_ro_json).arg(&mount_dst);
+                    } else if active_stubs.contains(&host_target) {
+                        let stub_src = if meta.is_dir() {
+                            &empty_ro_dir
+                        } else if sub.ends_with(".json") {
+                            &empty_ro_json
+                        } else {
+                            &empty_ro_file
+                        };
+                        cmd.arg("--ro-bind").arg(stub_src).arg(&mount_dst);
+                    } else {
+                        cmd.arg("--ro-bind").arg(&host_target).arg(&mount_dst);
+                    }
+                } else {
+                    if let Some(parent) = host_target.parent() {
+                        if fs::symlink_metadata(parent).is_err() {
+                            let mut to_create = Vec::new();
+                            let mut cur = parent.to_path_buf();
+                            while fs::symlink_metadata(&cur).is_err() && cur != overlay_canon {
+                                to_create.push(cur.clone());
+                                if let Some(p) = cur.parent() {
+                                    cur = p.to_path_buf();
+                                } else {
+                                    break;
+                                }
+                            }
+                            for p in to_create.into_iter().rev() {
+                                match fs::create_dir(&p) {
+                                    Ok(()) => ov_guard.record_created(&p)?,
+                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                                    Err(e) => {
+                                        return Err(FaradayError::fail_closed(format!(
+                                            "failed to create $HOME overlay RO stub dir '{}': {e}",
+                                            p.display()
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_file {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&host_target)
+                        {
+                            Ok(_) => ov_guard.record_created(&host_target)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "failed to create $HOME overlay RO stub file '{}': {e}",
+                                    host_target.display()
+                                )));
+                            }
+                        }
+                        let stub_src = if sub.ends_with(".json") {
+                            &empty_ro_json
+                        } else {
+                            &empty_ro_file
+                        };
+                        cmd.arg("--ro-bind").arg(stub_src).arg(&mount_dst);
+                    } else {
+                        match fs::create_dir(&host_target) {
+                            Ok(()) => ov_guard.record_created(&host_target)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "failed to create $HOME overlay RO dir '{}': {e}",
+                                    host_target.display()
+                                )));
+                            }
+                        }
+                        cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&mount_dst);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        for &(sub, is_file) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
+            if sub == ".gitconfig" && bound_host_gitconfig {
+                continue;
+            }
+            let mount_dst = home_dir.join(sub);
+            let stub_src = if !is_file {
+                &empty_ro_dir
+            } else if sub.ends_with(".json") {
+                &empty_ro_json
+            } else {
+                &empty_ro_file
+            };
+            cmd.arg("--ro-bind").arg(stub_src).arg(&mount_dst);
+        }
     }
 
     // Bind discovered read-only host toolchains (~/.local/bin, ~/.cargo/bin, ~/.nvm, /nix, etc.)
@@ -729,26 +1980,98 @@ pub fn run_linux_sandbox_with_home(
         cmd.arg("--ro-bind").arg(tc_dir).arg(tc_dir);
     }
 
-    // Mount Git worktree metadata if workspace is a worktree, while locking config & hooks RO.
+    // Mount Git worktree metadata if workspace is a worktree, while locking config, config.worktree, & hooks RO.
     if let Some((ref gd, ref cd)) = worktree_dirs {
         cmd.arg("--bind").arg(gd).arg(gd);
+        let mut wt_dirs_to_lock: Vec<&PathBuf> = vec![gd];
         if let Some(c) = cd {
             cmd.arg("--bind").arg(c).arg(c);
-            for protected in [c.join("config"), c.join("config.worktree"), c.join("hooks")] {
-                if protected.exists() {
-                    cmd.arg("--ro-bind").arg(&protected).arg(&protected);
+            wt_dirs_to_lock.push(c);
+        }
+        with_stub_lock(&stub_guard.coord_dir, || {
+            for dir in wt_dirs_to_lock {
+                for (name, is_file) in [("config", true), ("config.worktree", true), ("hooks", false)] {
+                    let protected = dir.join(name);
+                    match fs::symlink_metadata(&protected) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(FaradayError::fail_closed(format!(
+                                    "refusing symlinked git worktree metadata '{}'",
+                                    protected.display()
+                                )));
+                            }
+                            cmd.arg("--ro-bind").arg(&protected).arg(&protected);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            if is_file {
+                                match fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .custom_flags(libc::O_NOFOLLOW)
+                                    .open(&protected)
+                                {
+                                    Ok(_) => stub_guard.record_created(&protected)?,
+                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                                    Err(e) => {
+                                        return Err(FaradayError::fail_closed(format!(
+                                            "failed to create git worktree RO stub '{}': {e}",
+                                            protected.display()
+                                        )));
+                                    }
+                                }
+                                cmd.arg("--ro-bind").arg(&empty_ro_file).arg(&protected);
+                            } else {
+                                match fs::create_dir(&protected) {
+                                    Ok(()) => stub_guard.record_created(&protected)?,
+                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                                    Err(e) => {
+                                        return Err(FaradayError::fail_closed(format!(
+                                            "failed to create git worktree RO hooks stub '{}': {e}",
+                                            protected.display()
+                                        )));
+                                    }
+                                }
+                                cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&protected);
+                            }
+                        }
+                        Err(e) => {
+                            return Err(FaradayError::fail_closed(format!(
+                                "failed to stat git worktree metadata '{}': {e}",
+                                protected.display()
+                            )));
+                        }
+                    }
                 }
             }
-        }
-        for protected in [gd.join("config"), gd.join("config.worktree"), gd.join("hooks")] {
-            if protected.exists() {
-                cmd.arg("--ro-bind").arg(&protected).arg(&protected);
-            }
-        }
+            Ok(())
+        })?;
     }
 
-    // Mount workspace R/W AFTER HOME/tmp tmpfs so workspaces inside $HOME or /tmp work.
-    cmd.arg("--bind").arg(workspace_root).arg(workspace_root);
+    // Mount workspace AFTER HOME/tmp tmpfs so workspaces inside $HOME or /tmp work.
+    // Enforce `workspace.allow_write`: full RW when `["."]` is present, otherwise RO root +
+    // RW bind-mounts sourced from pinned `O_PATH | O_NOFOLLOW` `/proc/self/fd/<N>` descriptors
+    // (100% immune to pathname symlink-swap TOCTOU races).
+    let mut inherited_bind_fds: Vec<libc::c_int> = Vec::new();
+    if workspace_rw_all {
+        cmd.arg("--bind").arg(workspace_root).arg(workspace_root);
+    } else {
+        use std::os::unix::io::AsRawFd;
+        cmd.arg("--ro-bind").arg(workspace_root).arg(workspace_root);
+        for (rw_abs, fd) in &pinned_allow_write_fds {
+            let raw_fd = fd.as_raw_fd();
+            inherited_bind_fds.push(raw_fd);
+            cmd.arg("--bind")
+                .arg(format!("/proc/self/fd/{raw_fd}"))
+                .arg(rw_abs);
+        }
+    }
+    // Lock root `.git` gitfile read-only if workspace is a worktree so agent cannot redirect `gitdir:`.
+    if worktree_dirs.is_some() {
+        let root_dot_git = workspace_root.join(".git");
+        if fs::symlink_metadata(&root_dot_git).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+            cmd.arg("--ro-bind").arg(&root_dot_git).arg(&root_dot_git);
+        }
+    }
 
     // Recursively lock git submodule & worktree configs AND hooks (`.git/modules/**/config`,
     // `.git/modules/**/hooks`, `.git/worktrees/*/config`, `config.worktree`) read-only.
@@ -775,67 +2098,122 @@ pub fn run_linux_sandbox_with_home(
     // Bind-mount intra-repo read_only_subpaths as read-only AFTER workspace R/W bind.
     // Coordinated under per-workspace flock so parallel `faraday run` sessions never collide.
     with_stub_lock(&stub_guard.coord_dir, || {
+        let active_stubs = read_manifest_stubs(&stub_guard.coord_dir);
         for sub in policy.effective_read_only_subpaths(allow_test_edits) {
-            let abs = workspace_root.join(&sub);
-            if abs.exists() {
-                cmd.arg("--ro-bind").arg(&abs).arg(&abs);
-            } else if let Some(parent) = abs.parent() {
-                if !parent.exists() {
-                    if parent.starts_with(workspace_root) {
-                        let mut to_create = Vec::new();
-                        let mut cur = parent.to_path_buf();
-                        while !cur.exists() && cur != workspace_root {
-                            to_create.push(cur.clone());
-                            if let Some(p) = cur.parent() {
-                                cur = p.to_path_buf();
-                            } else {
-                                break;
-                            }
-                        }
-                        for p in to_create.into_iter().rev() {
-                            match fs::create_dir(&p) {
-                                Ok(()) => stub_guard.record_created(&p)?,
-                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                                Err(e) => {
-                                    return Err(FaradayError::fail_closed(format!(
-                                        "failed to create RO parent stub '{}': {e}",
-                                        p.display()
-                                    )))
-                                }
-                            }
-                        }
+            let abs = validate_and_resolve_subpath_no_symlink(workspace_root, &sub)?;
+            if let Ok(meta) = fs::symlink_metadata(&abs) {
+                if meta.is_file() && meta.len() == 0 && sub.ends_with(".json") {
+                    cmd.arg("--ro-bind").arg(&empty_ro_json).arg(&abs);
+                } else if active_stubs.contains(&abs) {
+                    let stub_src = if meta.is_dir() {
+                        &empty_ro_dir
+                    } else if sub.ends_with(".json") {
+                        &empty_ro_json
                     } else {
+                        &empty_ro_file
+                    };
+                    cmd.arg("--ro-bind").arg(stub_src).arg(&abs);
+                } else {
+                    cmd.arg("--ro-bind").arg(&abs).arg(&abs);
+                }
+            } else if let Some(parent) = abs.parent() {
+                // If workspace root is RO and this protected subpath does not exist outside any
+                // allow_write subpath, the agent already cannot create it (skip creating host stubs).
+                if !workspace_rw_all
+                    && !allowed_write_paths
+                        .iter()
+                        .any(|rw| abs.starts_with(rw) || rw.starts_with(&abs))
+                {
+                    continue;
+                }
+                if fs::symlink_metadata(parent).is_err() {
+                    let mut to_create = Vec::new();
+                    let mut cur = parent.to_path_buf();
+                    while fs::symlink_metadata(&cur).is_err() && cur != workspace_root {
+                        to_create.push(cur.clone());
+                        if let Some(p) = cur.parent() {
+                            cur = p.to_path_buf();
+                        } else {
+                            break;
+                        }
+                    }
+                    // Verify deepest existing ancestor is inside canonical workspace_root (never symlinked outside).
+                    let deepest_canon = cur.canonicalize().map_err(|e| {
+                        FaradayError::fail_closed(format!(
+                            "failed to canonicalize RO stub ancestor '{}': {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    if !deepest_canon.starts_with(workspace_root) {
                         return Err(FaradayError::fail_closed(format!(
-                            "protected subpath '{sub}' escapes workspace root"
+                            "protected subpath '{sub}' ancestor escapes workspace root via symlink"
                         )));
                     }
-                }
-                if parent.exists() {
-                    if looks_like_file_subpath(&sub) {
-                        match fs::OpenOptions::new().write(true).create_new(true).open(&abs) {
-                            Ok(_) => stub_guard.record_created(&abs)?,
-                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    for p in to_create.into_iter().rev() {
+                        match fs::create_dir(&p) {
+                            Ok(()) => stub_guard.record_created(&p)?,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                                    return Err(FaradayError::fail_closed(format!(
+                                        "symlink race detected at RO parent stub '{}'",
+                                        p.display()
+                                    )));
+                                }
+                            }
                             Err(e) => {
                                 return Err(FaradayError::fail_closed(format!(
-                                    "failed to create RO file stub '{}': {e}",
-                                    abs.display()
+                                    "failed to create RO parent stub '{}': {e}",
+                                    p.display()
                                 )))
                             }
                         }
-                        cmd.arg("--ro-bind").arg(&empty_ro_file).arg(&abs);
-                    } else {
-                        match fs::create_dir(&abs) {
-                            Ok(()) => stub_guard.record_created(&abs)?,
-                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                            Err(e) => {
-                                return Err(FaradayError::fail_closed(format!(
-                                    "failed to create RO dir stub '{}': {e}",
-                                    abs.display()
-                                )))
-                            }
-                        }
-                        cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&abs);
                     }
+                }
+                let parent_canon = parent.canonicalize().map_err(|e| {
+                    FaradayError::fail_closed(format!(
+                        "failed to canonicalize RO stub parent '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+                if !parent_canon.starts_with(workspace_root) {
+                    return Err(FaradayError::fail_closed(format!(
+                        "protected subpath '{sub}' parent escapes workspace root"
+                    )));
+                }
+                if looks_like_file_subpath(&sub) {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&abs)
+                    {
+                        Ok(_) => stub_guard.record_created(&abs)?,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(FaradayError::fail_closed(format!(
+                                "failed to create RO file stub '{}': {e}",
+                                abs.display()
+                            )))
+                        }
+                    }
+                    let stub_src = if sub.ends_with(".json") {
+                        &empty_ro_json
+                    } else {
+                        &empty_ro_file
+                    };
+                    cmd.arg("--ro-bind").arg(stub_src).arg(&abs);
+                } else {
+                    match fs::create_dir(&abs) {
+                        Ok(()) => stub_guard.record_created(&abs)?,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(FaradayError::fail_closed(format!(
+                                "failed to create RO dir stub '{}': {e}",
+                                abs.display()
+                            )))
+                        }
+                    }
+                    cmd.arg("--ro-bind").arg(&empty_ro_dir).arg(&abs);
                 }
             }
         }
@@ -843,8 +2221,22 @@ pub fn run_linux_sandbox_with_home(
     })?;
 
     // Mask existing intra-repo secret files (`.env`, `.env.*`, `*.local.json`) with chmod 0000 sentinel.
+    // Absent `.env` files are NOT pre-stubbed with 0000 (avoids breaking Vite/Next.js/dotenv);
+    // any newly planted secret file is caught and quarantined by post-run integrity verification.
+    // Fail closed if any matched secret path is a symlink (MS_BIND follows symlinks and would crash or mask the wrong target).
     let globset = build_repo_deny_globset(policy)?;
-    for secret_path in find_masked_repo_files(workspace_root, &globset) {
+    let (secret_paths, symlink_secrets) = find_masked_repo_files(workspace_root, &globset);
+    if !symlink_secrets.is_empty() {
+        let listed: Vec<String> = symlink_secrets
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return Err(FaradayError::fail_closed(format!(
+            "refusing symlinked secret file(s) matching deny_read_write: {} (remove or replace symlinks before running)",
+            listed.join(", ")
+        )));
+    }
+    for secret_path in secret_paths {
         cmd.arg("--ro-bind").arg(&sentinel_000).arg(&secret_path);
     }
 
@@ -878,7 +2270,17 @@ pub fn run_linux_sandbox_with_home(
                 .arg(sandbox_run_dir.join("approvals"));
         }
     }
+    if let Some(mcp_sock) = mcp_ctl_sock_path {
+        if let Some(mcp_dir) = mcp_sock.parent() {
+            if mcp_sock.exists() {
+                cmd.arg("--ro-bind")
+                    .arg(mcp_dir)
+                    .arg(sandbox_run_dir.join("mcp_ctl"));
+            }
+        }
+    }
 
+    cmd.arg("--setenv").arg("FARADAY_CAGED").arg("1");
     cmd.arg("--chdir").arg(workspace_root);
     cmd.arg("--").arg(&sandbox_self);
     cmd.arg("_exec-inner").arg(&sandbox_spec_path).arg("--");
@@ -899,12 +2301,35 @@ pub fn run_linux_sandbox_with_home(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    // Clear FD_CLOEXEC ONLY on pinned `allow_write` fds in the forked child right before exec'ing
+    // `bwrap` so `/proc/self/fd/<N>` stays valid for `bwrap --bind` without leaking across threads.
+    if !inherited_bind_fds.is_empty() {
+        use std::os::unix::process::CommandExt;
+        let fds_to_inherit = inherited_bind_fds.clone();
+        unsafe {
+            cmd.pre_exec(move || {
+                for &fd in &fds_to_inherit {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
     // Ignore SIGINT/SIGQUIT and trap SIGTERM/SIGHUP so child termination always returns
     // through `StubGuard::drop()` and cleans up empty host mount stubs.
     let _sig_guard = SignalIgnoreGuard::install();
     let mut child = cmd
         .spawn()
         .map_err(|e| FaradayError::fail_closed(format!("failed to execute bwrap: {e}")))?;
+    // Parent no longer needs the pinned `allow_write` fds once `bwrap` has been spawned.
+    drop(pinned_allow_write_fds);
     let mut forwarded_term = false;
     let status = loop {
         if let Some(st) = child
@@ -922,9 +2347,303 @@ pub fn run_linux_sandbox_with_home(
         thread::sleep(Duration::from_millis(20));
     };
 
-    // Explicitly drop stub_guard after bwrap exits so empty mountpoints are removed.
-    drop(stub_guard);
+    // Release stub guards and run post-run VFS parent-directory rename / unmask integrity checks
+    // atomically under `with_stub_lock`, ignoring any stubs still actively held by concurrent sessions
+    // and never quarantining manifest stubs.
+    if let (Some(ov), Some(ref before_ov), Some(ref mut ov_guard)) = (
+        sandbox_home_overlay,
+        &before_overlay_digests,
+        &mut overlay_stub_guard,
+    ) {
+        ov_guard.finish_and_check(|active_stubs| {
+            let tampered_ov: Vec<PathBuf> = crate::detect_tampered_protected_subpaths_excluding(
+                ov,
+                &overlay_subpaths,
+                before_ov,
+                active_stubs,
+            )
+            .into_iter()
+            .filter(|rel| !active_stubs.contains(&ov.join(rel)))
+            .collect();
+            if !tampered_ov.is_empty() {
+                let quarantined = crate::quarantine_nested_git_entries(ov, &tampered_ov);
+                let listed: Vec<String> = tampered_ov
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                return Err(FaradayError::fail_closed(format!(
+                    "POST-RUN OVERLAY INTEGRITY FAILURE: sandboxed process modified protected $HOME config(s): {} (quarantined: {})",
+                    listed.join(", "),
+                    quarantined.join(", ")
+                )));
+            }
+            Ok(())
+        })?;
+    }
+    stub_guard.finish_and_check(|active_stubs| {
+        let tampered_ro: Vec<PathBuf> = crate::detect_tampered_protected_subpaths_excluding(
+            workspace_root,
+            &effective_ro_subpaths,
+            &before_ro_digests,
+            active_stubs,
+        )
+        .into_iter()
+        .filter(|rel| !active_stubs.contains(&workspace_root.join(rel)))
+        .collect();
+        if !tampered_ro.is_empty() {
+            let quarantined = crate::quarantine_nested_git_entries(workspace_root, &tampered_ro);
+            let listed: Vec<String> = tampered_ro
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            return Err(FaradayError::fail_closed(format!(
+                "POST-RUN INTEGRITY FAILURE: sandboxed process modified read-only workspace path(s): {} (quarantined: {}; roll back with `faraday undo`)",
+                listed.join(", "),
+                quarantined.join(", ")
+            )));
+        }
+        let tampered_secrets: Vec<PathBuf> = crate::detect_tampered_workspace_secret_files_for_policy(
+            workspace_root,
+            policy,
+            &before_secret_digests,
+            active_stubs,
+        )
+        .into_iter()
+        .filter(|rel| !active_stubs.contains(&workspace_root.join(rel)))
+        .collect();
+        if !tampered_secrets.is_empty() {
+            let quarantined = crate::quarantine_nested_git_entries(workspace_root, &tampered_secrets);
+            let listed: Vec<String> = tampered_secrets
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            return Err(FaradayError::fail_closed(format!(
+                "POST-RUN INTEGRITY FAILURE: sandboxed process created or replaced workspace secret file(s): {} (quarantined: {}; roll back with `faraday undo`)",
+                listed.join(", "),
+                quarantined.join(", ")
+            )));
+        }
+        Ok(())
+    })?;
 
+    Ok(status.code().unwrap_or(EXIT_FAIL_CLOSED))
+}
+
+/// Execute an isolated OAuth login flow on Linux inside `bwrap` (never falls back unsandboxed).
+/// Uses `StubGuard` cleanup, `env_clear()` + safe allowlist, RO `/run/systemd/resolve`, and mounts
+/// `PROTECTED_HOME_OVERLAY_SUBPATHS` BEFORE host toolchains so `~/.local/bin` etc. stay accessible.
+pub fn run_linux_login_sandbox(overlay: &Path, login_cmd: &[String]) -> Result<i32> {
+    if login_cmd.is_empty() {
+        return Err(FaradayError::fail_closed("no login command specified"));
+    }
+    let bwrap = find_bwrap()?;
+    let host_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
+    let overlay_canon = ensure_safe_overlay_path(overlay, &host_home)?;
+
+    let sentinel_dir = tempfile::tempdir().map_err(|e| {
+        FaradayError::fail_closed(format!("failed to create login sentinel dir: {e}"))
+    })?;
+    let empty_ro_file = sentinel_dir.path().join("empty_ro_file");
+    let empty_ro_json = sentinel_dir.path().join("empty_ro_json");
+    let empty_ro_dir = sentinel_dir.path().join("empty_ro_dir");
+    fs::write(&empty_ro_file, "")?;
+    fs::write(&empty_ro_json, "{}\n")?;
+    fs::create_dir_all(&empty_ro_dir)?;
+    fs::set_permissions(&empty_ro_file, fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(&empty_ro_json, fs::Permissions::from_mode(0o444))?;
+    fs::set_permissions(&empty_ro_dir, fs::Permissions::from_mode(0o555))?;
+
+    let ro_toolchains = discover_ro_toolchains(&host_home, &overlay_canon, login_cmd);
+    let mut ov_guard = StubGuard::acquire(&overlay_canon)?;
+
+    let mut c = Command::new(&bwrap);
+    c.arg("--unshare-pid")
+        .arg("--unshare-ipc")
+        .arg("--unshare-uts")
+        .arg("--die-with-parent")
+        .arg("--proc")
+        .arg("/proc")
+        .arg("--dev")
+        .arg("/dev")
+        .arg("--tmpfs")
+        .arg("/tmp")
+        .arg("--tmpfs")
+        .arg("/run");
+    for sys_dir in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+        if Path::new(sys_dir).exists() {
+            c.arg("--ro-bind").arg(sys_dir).arg(sys_dir);
+        }
+    }
+    // Preserve systemd-resolved stub-resolv.conf (target of /etc/resolv.conf symlink on Ubuntu 24.04+).
+    if Path::new("/run/systemd/resolve").exists() {
+        c.arg("--ro-bind")
+            .arg("/run/systemd/resolve")
+            .arg("/run/systemd/resolve");
+    }
+
+    // Mount ONLY the agent overlay at `$HOME` (real host ~/.ssh, ~/.aws, workspace hidden).
+    c.arg("--bind").arg(&overlay_canon).arg(&host_home);
+
+    // Lock protected user-scope hook/config subpaths inside the overlay RO BEFORE mounting host toolchains
+    // (otherwise `.local/bin` / `.cargo/bin` RO empty stubs would hide user-installed agent binaries!).
+    with_stub_lock(&ov_guard.coord_dir, || {
+        let active_stubs = read_manifest_stubs(&ov_guard.coord_dir);
+        for &(sub, is_file) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
+            let host_target = validate_and_resolve_subpath_no_symlink(&overlay_canon, sub)?;
+            let dst = host_home.join(sub);
+            if let Ok(meta) = fs::symlink_metadata(&host_target) {
+                if meta.is_file() && meta.len() == 0 && sub.ends_with(".json") {
+                    c.arg("--ro-bind").arg(&empty_ro_json).arg(&dst);
+                } else if active_stubs.contains(&host_target) {
+                    let src = if meta.is_dir() {
+                        &empty_ro_dir
+                    } else if sub.ends_with(".json") {
+                        &empty_ro_json
+                    } else {
+                        &empty_ro_file
+                    };
+                    c.arg("--ro-bind").arg(src).arg(&dst);
+                } else {
+                    c.arg("--ro-bind").arg(&host_target).arg(&dst);
+                }
+            } else {
+                if let Some(parent) = host_target.parent() {
+                    if fs::symlink_metadata(parent).is_err() {
+                        let mut to_create = Vec::new();
+                        let mut cur = parent.to_path_buf();
+                        while fs::symlink_metadata(&cur).is_err() && cur != overlay_canon {
+                            to_create.push(cur.clone());
+                            if let Some(p) = cur.parent() {
+                                cur = p.to_path_buf();
+                            } else {
+                                break;
+                            }
+                        }
+                        for p in to_create.into_iter().rev() {
+                            match fs::create_dir(&p) {
+                                Ok(()) => ov_guard.record_created(&p)?,
+                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                                Err(e) => {
+                                    return Err(FaradayError::fail_closed(format!(
+                                        "failed to create login overlay stub dir '{}': {e}",
+                                        p.display()
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_file {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&host_target)
+                    {
+                        Ok(_) => ov_guard.record_created(&host_target)?,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(FaradayError::fail_closed(format!(
+                                "failed to create login overlay stub file '{}': {e}",
+                                host_target.display()
+                            )));
+                        }
+                    }
+                    let src = if sub.ends_with(".json") {
+                        &empty_ro_json
+                    } else {
+                        &empty_ro_file
+                    };
+                    c.arg("--ro-bind").arg(src).arg(&dst);
+                } else {
+                    match fs::create_dir(&host_target) {
+                        Ok(()) => ov_guard.record_created(&host_target)?,
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(FaradayError::fail_closed(format!(
+                                "failed to create login overlay stub dir '{}': {e}",
+                                host_target.display()
+                            )));
+                        }
+                    }
+                    c.arg("--ro-bind").arg(&empty_ro_dir).arg(&dst);
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    // Expose read-only host toolchains AFTER overlay protected locks so agent CLIs resolve.
+    for tc in &ro_toolchains {
+        c.arg("--ro-bind").arg(tc).arg(tc);
+    }
+
+    c.arg("--chdir").arg(&host_home);
+    c.arg("--").args(login_cmd);
+
+    // Strict env_clear() + safe login allowlist (never leak AWS/API/SSH/GPG/Docker env vars).
+    c.env_clear();
+    for key in [
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "TERM",
+        "COLORTERM",
+        "LANG",
+        "LC_ALL",
+        "EDITOR",
+        "VISUAL",
+        "BROWSER",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            c.env(key, val);
+        }
+    }
+    c.env("HOME", &host_home);
+    c.env("XDG_CONFIG_HOME", host_home.join(".config"));
+    c.env("XDG_DATA_HOME", host_home.join(".local/share"));
+    c.env("XDG_CACHE_HOME", host_home.join(".cache"));
+    c.env("XDG_STATE_HOME", host_home.join(".local/state"));
+
+    let _sig_guard = SignalIgnoreGuard::install();
+    let mut child = c.spawn().map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to launch caged login command '{}': {e}",
+            login_cmd.join(" ")
+        ))
+    })?;
+    let mut forwarded_term = false;
+    let status = loop {
+        if let Some(st) = child
+            .try_wait()
+            .map_err(|e| FaradayError::fail_closed(format!("failed waiting on login bwrap: {e}")))?
+        {
+            break st;
+        }
+        if !forwarded_term && TERM_SIGNAL_RECEIVED.load(Ordering::SeqCst) {
+            forwarded_term = true;
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    ov_guard.finish_and_check(|_| Ok(()))?;
     Ok(status.code().unwrap_or(EXIT_FAIL_CLOSED))
 }
 
@@ -954,6 +2673,12 @@ pub fn exec_inner(spec_path: &Path, command: &[String]) -> Result<i32> {
             "failed to unlink inner_spec.json containing HMAC key: {e}"
         ))
     })?;
+
+    // Verify all `workspace.allow_write` bind mounts inside the private mount namespace match
+    // their pinned `(st_dev, st_ino)` with zero symlinks BEFORE launching the agent.
+    if spec.workspace_read_only && !spec.allowed_write_inodes.is_empty() {
+        verify_allow_write_inodes(&spec.workspace_root, &spec.allowed_write_inodes)?;
+    }
 
     let mut proxy_port: Option<u16> = None;
     if spec.network_mode == NetworkMode::ProxyOnly {
@@ -1094,6 +2819,7 @@ pub fn exec_agent(agent_spec_path: &Path, command: &[String]) -> Result<i32> {
             &spec.run_dir,
             &spec.extra_ro_paths,
             &spec.extra_rw_paths,
+            spec.workspace_read_only,
         )?;
     }
     if spec.enforce_seccomp {
@@ -1225,6 +2951,10 @@ fn identify_local_peer(
     let inode = inode?;
     let needle = format!("socket:[{inode}]");
 
+    // Scan ALL PIDs holding `socket:[inode]`: if more than one distinct executable shares the
+    // socket FD (cross-exec FD inheritance spoofing), fail closed by returning `None` (HTTP 403).
+    let mut holders: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut matched_pid: Option<u32> = None;
     for entry in fs::read_dir("/proc").ok()? {
         let Ok(entry) = entry else { continue };
         let pid_str = entry.file_name();
@@ -1240,38 +2970,114 @@ fn identify_local_peer(
                 if link.to_string_lossy() == needle {
                     let exe = fs::read_link(entry.path().join("exe")).ok()?;
                     let exe_canon = exe.canonicalize().unwrap_or(exe);
-                    // NEVER trust binaries residing inside the writable workspace (even if workspace is under /opt!)
-                    if exe_canon.starts_with(workspace_root) {
-                        return Some((format!("untrusted:{}", exe_canon.display()), pid));
+                    holders.insert(exe_canon);
+                    matched_pid = Some(pid);
+                    if holders.len() > 1 {
+                        return None;
                     }
-                    let exe_str = exe_canon.to_string_lossy();
-                    let trusted_prefixes = [
-                        "/usr/bin/",
-                        "/bin/",
-                        "/usr/local/bin/",
-                        "/usr/sbin/",
-                        "/sbin/",
-                        "/opt/",
-                        "/nix/store/",
-                        "/run/faraday/bin/",
-                    ];
-                    let extra_dir = std::env::var("FARADAY_TRUSTED_BIN_DIR").ok();
-                    let is_trusted = trusted_prefixes.iter().any(|p| exe_str.starts_with(p))
-                        || ro_toolchains.iter().any(|d| exe_canon.starts_with(d))
-                        || extra_dir
-                            .as_deref()
-                            .is_some_and(|d| !d.is_empty() && exe_str.starts_with(d));
-                    if !is_trusted {
-                        return Some((format!("untrusted:{exe_str}"), pid));
-                    }
-                    let raw_name = exe_canon.file_name()?.to_string_lossy().to_string();
-                    let clean = raw_name.trim_end_matches(" (deleted)").to_string();
-                    return Some((clean, pid));
+                    break;
                 }
             }
         }
     }
-    None
+    let exe_canon = holders.into_iter().next()?;
+    let pid = matched_pid?;
+    // NEVER trust binaries residing inside the writable workspace (even if workspace is under /opt!)
+    if exe_canon.starts_with(workspace_root) {
+        return Some((format!("untrusted:{}", exe_canon.display()), pid));
+    }
+    let exe_str = exe_canon.to_string_lossy();
+    let trusted_prefixes = [
+        "/usr/bin/",
+        "/bin/",
+        "/usr/local/bin/",
+        "/usr/sbin/",
+        "/sbin/",
+        "/usr/lib/",
+        "/usr/libexec/",
+        "/lib/",
+        "/usr/lib64/",
+        "/lib64/",
+        "/opt/",
+        "/nix/store/",
+        "/run/faraday/bin/",
+    ];
+    let extra_dir: Option<PathBuf> = std::env::var("FARADAY_TRUSTED_BIN_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .map(|p| p.canonicalize().unwrap_or(p));
+    let is_path_trusted = |p: &Path| -> bool {
+        if p.starts_with(workspace_root) {
+            return false;
+        }
+        let s = p.to_string_lossy();
+        trusted_prefixes.iter().any(|pref| s.starts_with(pref))
+            || ro_toolchains.iter().any(|d| p.starts_with(d))
+            || extra_dir.as_deref().is_some_and(|d| p.starts_with(d))
+    };
+    if !is_path_trusted(&exe_canon) {
+        return Some((format!("untrusted:{exe_str}"), pid));
+    }
+
+    // Defend against LD_PRELOAD / LD_AUDIT shared-library injection into trusted binaries
+    // (e.g. `LD_PRELOAD=/work/evil.so git ...` or `unsetenv` after constructor load).
+    if is_pid_ld_preload_tainted(pid, &is_path_trusted) {
+        return Some((format!("untrusted:ld_preload:{exe_str}"), pid));
+    }
+
+    let raw_name = exe_canon.file_name()?.to_string_lossy().to_string();
+    let clean = raw_name.trim_end_matches(" (deleted)").to_string();
+    Some((clean, pid))
+}
+
+fn is_pid_ld_preload_tainted<F: Fn(&Path) -> bool>(pid: u32, is_path_trusted: &F) -> bool {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    // 1. Check /proc/<pid>/environ for non-empty LD_PRELOAD or LD_AUDIT
+    let Ok(environ_bytes) = fs::read(proc_dir.join("environ")) else {
+        // Fail closed if we cannot inspect the peer process's environment (e.g. PR_SET_DUMPABLE=0)
+        return true;
+    };
+    for entry in environ_bytes.split(|&b| b == 0) {
+        if let Some(val) = entry
+            .strip_prefix(b"LD_PRELOAD=")
+            .or_else(|| entry.strip_prefix(b"LD_AUDIT="))
+        {
+            if !val.is_empty() {
+                return true;
+            }
+        }
+    }
+    // 2. Check /proc/<pid>/maps for any file-backed executable mapping from an untrusted/deleted path
+    let Ok(maps) = fs::read_to_string(proc_dir.join("maps")) else {
+        return true;
+    };
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let _addr = parts.next();
+        let Some(perms) = parts.next() else {
+            continue;
+        };
+        if !perms.contains('x') {
+            continue;
+        }
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let _inode = parts.next();
+        let rest: String = parts.collect::<Vec<_>>().join(" ");
+        if !rest.starts_with('/') {
+            continue;
+        }
+        if rest.ends_with(" (deleted)") {
+            return true;
+        }
+        let mapped = Path::new(&rest);
+        let canon = mapped.canonicalize().unwrap_or_else(|_| mapped.to_path_buf());
+        if !is_path_trusted(&canon) {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply_no_new_privs() -> Result<()> {
@@ -1335,6 +3141,7 @@ fn apply_landlock(
     run_dir: &Path,
     extra_ro_paths: &[PathBuf],
     extra_rw_paths: &[PathBuf],
+    workspace_read_only: bool,
 ) -> Result<()> {
     const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
     const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
@@ -1400,7 +3207,22 @@ fn apply_landlock(
     }
 
     let add_path = |path: &Path, access: u64| -> Result<()> {
-        if !path.exists() {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(());
+        };
+        // Landlock returns EINVAL if directory-only access flags (e.g. READ_DIR, MAKE_REG)
+        // are attached to a non-directory rule (such as `workspace.allow_write: ["README.md"]`).
+        let file_only_mask = (ACCESS_EXECUTE
+            | ACCESS_WRITE_FILE
+            | ACCESS_READ_FILE
+            | ACCESS_TRUNCATE)
+            & handled;
+        let effective_access = if meta.is_dir() {
+            access
+        } else {
+            access & file_only_mask
+        };
+        if effective_access == 0 {
             return Ok(());
         }
         let c_path = CString::new(path.as_os_str().as_bytes())
@@ -1410,7 +3232,7 @@ fn apply_landlock(
             return Ok(());
         }
         let pb = LandlockPathBeneathAttr {
-            allowed_access: access,
+            allowed_access: effective_access,
             parent_fd: fd,
         };
         let rc = unsafe {
@@ -1450,18 +3272,24 @@ fn apply_landlock(
     for ro in extra_ro_paths {
         add_path(ro, ro_access)?;
     }
-    // Read-write device essentials, /tmp, workspace, isolated $HOME overlay, and git worktree dirs;
-    // /run/faraday itself is RO, and only /run/faraday/wire gets write access for UDS socket connect.
+    // Read-write device essentials, /tmp, workspace (unless allow_write restricted it to RO root),
+    // isolated $HOME overlay, and git worktree dirs; /run/faraday stays RO for `_exec-agent`.
     add_path(Path::new("/dev"), rw_access)?;
     add_path(Path::new("/tmp"), rw_access)?;
-    add_path(workspace_root, rw_access)?;
+    if workspace_read_only {
+        add_path(workspace_root, ro_access)?;
+    } else {
+        add_path(workspace_root, rw_access)?;
+    }
     for rw in extra_rw_paths {
         add_path(rw, rw_access)?;
     }
+    // `/run/faraday` is strictly read-only for `_exec-agent` (only `_exec-inner` connects to `wire.sock`).
+    // Grant write/connect permission ONLY to the host-mediated `mcp.sock` file if present.
     add_path(run_dir, ro_access)?;
-    let wire_dir = run_dir.join("wire");
-    if wire_dir.exists() {
-        add_path(&wire_dir, ro_access | ACCESS_WRITE_FILE)?;
+    let mcp_sock = run_dir.join("mcp_ctl/mcp.sock");
+    if mcp_sock.exists() {
+        add_path(&mcp_sock, (ACCESS_READ_FILE | ACCESS_WRITE_FILE) & handled)?;
     }
 
     let rc = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
@@ -1495,6 +3323,7 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+#[cfg(target_arch = "x86_64")]
 const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
@@ -1520,6 +3349,11 @@ fn expected_audit_arch() -> u32 {
 }
 
 fn blocked_syscall_numbers() -> Vec<u32> {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_KEXEC_FILE_LOAD: u32 = 320;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_KEXEC_FILE_LOAD: u32 = 294;
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         vec![
@@ -1535,10 +3369,18 @@ fn blocked_syscall_numbers() -> Vec<u32> {
             libc::SYS_mount as u32,
             libc::SYS_umount2 as u32,
             libc::SYS_pivot_root as u32,
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            431, // fsconfig
+            432, // fsmount
+            433, // fspick
+            442, // mount_setattr
             libc::SYS_unshare as u32,
             libc::SYS_setns as u32,
             libc::SYS_bpf as u32,
             libc::SYS_kexec_load as u32,
+            SYS_KEXEC_FILE_LOAD,
             libc::SYS_userfaultfd as u32,
             libc::SYS_perf_event_open as u32,
         ]

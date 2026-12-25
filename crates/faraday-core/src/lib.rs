@@ -10,8 +10,9 @@ pub use policy::{
     PhantomEnvSpec, Policy,
 };
 pub use receipt::{
-    append_receipt, load_or_create_signing_key, sha256_hex, sign_receipt, verify_receipt,
-    verify_receipt_file, SignedReceipt, VerificationReport,
+    append_receipt, load_or_create_signing_key, sha256_hex, sign_receipt,
+    sign_test_delete_approval, verify_receipt, verify_receipt_file, verify_test_delete_approval,
+    SignedReceipt, VerificationReport,
 };
 pub use stats::{
     collect_live_telemetry, collect_live_telemetry_at, verify_home_receipts, CategoryCounts,

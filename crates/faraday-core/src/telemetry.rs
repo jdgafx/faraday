@@ -45,6 +45,7 @@ pub struct FaradayEventDetails {
 }
 
 impl OcsfEvent {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: &str,
         event_type: &str,
@@ -127,18 +128,21 @@ impl OcsfEvent {
 }
 
 pub fn append_ocsf_event(path: &Path, event: &OcsfEvent) -> Result<()> {
+    static OCSF_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FaradayError::fail_closed(format!("failed to create ocsf dir: {e}")))?;
     }
-    let line = serde_json::to_string(event)
+    let mut line = serde_json::to_string(event)
         .map_err(|e| FaradayError::fail_closed(format!("failed to encode OCSF event: {e}")))?;
+    line.push('\n');
+    let _guard = OCSF_APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| FaradayError::fail_closed(format!("failed to open OCSF log: {e}")))?;
-    writeln!(f, "{line}")
+    f.write_all(line.as_bytes())
         .map_err(|e| FaradayError::fail_closed(format!("failed to append OCSF event: {e}")))?;
     Ok(())
 }
@@ -166,5 +170,40 @@ mod tests {
             otlp["resourceLogs"][0]["resource"]["attributes"][0]["value"]["stringValue"],
             "faraday"
         );
+    }
+
+    #[test]
+    fn concurrent_ocsf_appends_never_interleave_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("ocsf.jsonl");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let p = log_path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let ev = OcsfEvent::new(
+                            &format!("s-{t}-{i}"),
+                            "proxy_allow",
+                            "agy",
+                            "daily-cloudcode-pa.googleapis.com",
+                            "allow",
+                            "ok",
+                            false,
+                            "00",
+                        );
+                        append_ocsf_event(&p, &ev).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let body = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let _: serde_json::Value = serde_json::from_str(line).expect("valid JSONL line");
+        }
     }
 }

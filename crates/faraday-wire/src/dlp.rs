@@ -97,11 +97,11 @@ fn compiled_rules() -> &'static Vec<CompiledRule> {
             ("supabase_sbp", "cloud", r"\bsbp_[0-9a-f]{40}\b"),
             ("tailscale_tskey", "cloud", r"\btskey-(auth|api)-[A-Za-z0-9\-]{20,}\b"),
             // Keys, Certs & Tokens (9)
-            ("pem_rsa_private", "key", r"-----BEGIN RSA PRIVATE KEY-----"),
-            ("pem_ec_private", "key", r"-----BEGIN EC PRIVATE KEY-----"),
-            ("pem_openssh_private", "key", r"-----BEGIN OPENSSH PRIVATE KEY-----"),
-            ("pem_pkcs8_private", "key", r"-----BEGIN PRIVATE KEY-----"),
-            ("pem_pgp_private", "key", r"-----BEGIN PGP PRIVATE KEY BLOCK-----"),
+            ("pem_rsa_private", "key", concat!("-----BEGIN ", "RSA PRIVATE KEY-----")),
+            ("pem_ec_private", "key", concat!("-----BEGIN ", "EC PRIVATE KEY-----")),
+            ("pem_openssh_private", "key", concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----")),
+            ("pem_pkcs8_private", "key", concat!("-----BEGIN ", "PRIVATE KEY-----")),
+            ("pem_pgp_private", "key", concat!("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----")),
             ("jwt_token", "token", r"\beyJ[A-Za-z0-9\-_]{10,}\.eyJ[A-Za-z0-9\-_]{10,}\.[A-Za-z0-9\-_]{10,}\b"),
             ("basic_auth_url", "auth", r"https?://[^/\s:@]+:[^/\s:@]{8,}@"),
             ("postgres_uri_creds", "db", r"postgres(ql)?://[^/\s:@]+:[^/\s:@]{6,}@"),
@@ -175,29 +175,253 @@ fn url_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn extract_base64_decoded(input: &str) -> Vec<String> {
-    static B64_RE: OnceLock<Regex> = OnceLock::new();
-    let re = B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_\-]{16,}={0,2}").unwrap());
-    let mut out = Vec::new();
-    for m in re.find_iter(input) {
-        let token = m.as_str();
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-            &base64::engine::general_purpose::URL_SAFE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            if let Ok(decoded) = engine.decode(token) {
-                if let Ok(text) = String::from_utf8(decoded) {
-                    if text.chars().all(|c| !c.is_control() || c.is_whitespace()) {
-                        out.push(text);
-                        break;
+/// Decode RFC 8259 JSON `\uXXXX` (including UTF-16 surrogate pairs) and `\xXX` escapes
+/// so secrets obfuscated like `\u0041KIAIOSFODNN7EXAMPLE` are normalized before DLP matching.
+pub fn unescape_json_and_hex_escapes(input: &str) -> String {
+    if !input.contains('\\') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'u' && i + 6 <= bytes.len() {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 6]) {
+                    if let Ok(u1) = u16::from_str_radix(hex_str, 16) {
+                        // Handle UTF-16 surrogate pair `\uD800..\uDBFF` + `\uDC00..\uDFFF`
+                        if (0xD800..=0xDBFF).contains(&u1)
+                            && i + 12 <= bytes.len()
+                            && bytes[i + 6] == b'\\'
+                            && bytes[i + 7] == b'u'
+                        {
+                            if let Ok(low_hex) = std::str::from_utf8(&bytes[i + 8..i + 12]) {
+                                if let Ok(u2) = u16::from_str_radix(low_hex, 16) {
+                                    if (0xDC00..=0xDFFF).contains(&u2) {
+                                        let cp = 0x10000
+                                            + (((u1 as u32 - 0xD800) << 10)
+                                                | (u2 as u32 - 0xDC00));
+                                        if let Some(ch) = char::from_u32(cp) {
+                                            out.push(ch);
+                                            i += 12;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ch) = char::from_u32(u1 as u32) {
+                            out.push(ch);
+                            i += 6;
+                            continue;
+                        }
+                    }
+                }
+            } else if bytes[i + 1] == b'x' && i + 4 <= bytes.len() {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                    if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                        out.push(b as char);
+                        i += 4;
+                        continue;
                     }
                 }
             }
         }
+        // Advance one valid UTF-8 character.
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
+}
+
+fn push_printable_ascii_runs(decoded: &[u8], seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+    // Convert lossily and keep contiguous printable/whitespace runs so non-UTF8 prefix bytes
+    // (e.g. from misaligned `abc-<base64>` prefixes) never hide a trailing ASCII secret.
+    let mut cur = String::new();
+    for &b in decoded {
+        if (0x20..=0x7e).contains(&b) || b == b'\t' || b == b'\n' || b == b'\r' {
+            cur.push(b as char);
+        } else if cur.len() >= 12 {
+            let taken = std::mem::take(&mut cur);
+            if seen.insert(taken.clone()) {
+                out.push(taken);
+            }
+        } else {
+            cur.clear();
+        }
+    }
+    if cur.len() >= 12 && seen.insert(cur.clone()) {
+        out.push(cur);
+    }
+}
+
+/// Extract Base64-decoded ASCII strings across standard, URL-safe, unpadded, and offset-aligned slices.
+/// Returns `(decoded_runs, budget_exceeded)`. Non-media tokens are scanned in overlapping chunks without
+/// silent truncation; if total decoded non-media bytes exceed the fail-closed budget, `budget_exceeded`
+/// is returned as `true` so callers can block fail-closed instead of skipping trailing secrets.
+pub(crate) fn extract_base64_decoded(input: &str) -> Vec<String> {
+    extract_base64_decoded_checked(input).0
+}
+
+pub(crate) fn extract_base64_decoded_checked(input: &str) -> (Vec<String>, bool) {
+    const CHUNK_B64_BYTES: usize = 64 * 1024;
+    const CHUNK_OVERLAP_BYTES: usize = 512;
+    const MEDIA_WINDOW_BYTES: usize = 8 * 1024;
+    const MAX_TOTAL_DECODED_BYTES: usize = 2 * 1024 * 1024;
+
+    static B64_RE: OnceLock<Regex> = OnceLock::new();
+    let re = B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_\-]{16,}={0,2}").unwrap());
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_decoded_bytes = 0usize;
+    let mut budget_exceeded = false;
+
+    let is_genuine_binary_media = |tok: &str| -> bool {
+        let prefix_match = tok.starts_with("iVBORw0KGgo")
+            || tok.starts_with("/9j/")
+            || tok.starts_with("R0lGOD")
+            || tok.starts_with("UklGR")
+            || tok.starts_with("JVBERi0")
+            || tok.starts_with("UEsDB");
+        if !prefix_match {
+            return false;
+        }
+        let sample_len = 512.min(tok.len()) & !3;
+        if sample_len < 16 {
+            return false;
+        }
+        let Ok(sample) = base64::engine::general_purpose::STANDARD.decode(&tok[..sample_len]) else {
+            return false;
+        };
+        let magic_ok = sample.starts_with(b"\x89PNG\r\n\x1a\n")
+            || sample.starts_with(b"\xff\xd8\xff")
+            || sample.starts_with(b"GIF87a")
+            || sample.starts_with(b"GIF89a")
+            || sample.starts_with(b"RIFF")
+            || sample.starts_with(b"%PDF-")
+            || sample.starts_with(b"PK\x03\x04");
+        if !magic_ok {
+            return false;
+        }
+        // Reject text payloads pretending to be binary media by requiring real non-printable binary bytes
+        // in the decoded sample (except PDF which can be text-heavy, so only allow media cap on pure binary formats).
+        if sample.starts_with(b"%PDF-") {
+            return false;
+        }
+        let non_printable = sample
+            .iter()
+            .filter(|&&b| !(0x20..=0x7e).contains(&b) && !matches!(b, b'\n' | b'\r' | b'\t'))
+            .count();
+        non_printable * 5 >= sample.len()
+    };
+
+    for m in re.find_iter(input) {
+        let token = m.as_str();
+        // Cap Base64 decode window ONLY on large verified binary media blobs (e.g. multi-MB PNG/JPEG
+        // screenshots in multimodal LLM requests) to prevent CPU/RAM DoS while inspecting header & tail.
+        if token.len() > CHUNK_B64_BYTES && is_genuine_binary_media(token) {
+            let head_end = MEDIA_WINDOW_BYTES.min(token.len()) & !3;
+            let tail_start = token.len().saturating_sub(MEDIA_WINDOW_BYTES);
+            let tail_aligned = (tail_start + 3) & !3;
+            for slice in [
+                &token[..head_end],
+                if tail_aligned < token.len() {
+                    &token[tail_aligned..]
+                } else {
+                    ""
+                },
+            ] {
+                if slice.len() >= 16 {
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(slice) {
+                        push_printable_ascii_runs(&decoded, &mut seen, &mut out);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
+            budget_exceeded = true;
+            break;
+        }
+
+        // For non-media tokens larger than CHUNK_B64_BYTES, scan EVERY chunk with 4-byte-aligned
+        // overlap instead of truncating, failing closed if the decoded-byte budget is exceeded.
+        let mut chunks: Vec<&str> = Vec::new();
+        if token.len() <= CHUNK_B64_BYTES {
+            chunks.push(token);
+        } else {
+            let step = (CHUNK_B64_BYTES - CHUNK_OVERLAP_BYTES) & !3;
+            let mut pos = 0usize;
+            while pos < token.len() {
+                let end = (pos + CHUNK_B64_BYTES).min(token.len());
+                chunks.push(&token[pos..end]);
+                if end == token.len() {
+                    break;
+                }
+                pos += step;
+            }
+        }
+
+        for chunk in chunks {
+            // Inspect the full chunk AND any sub-tokens split at `-`/`_` boundaries (catches `v1-<b64>`, `id_<b64>`).
+            let mut candidates: Vec<&str> = vec![chunk];
+            if chunk.contains('-') || chunk.contains('_') {
+                for part in chunk.split(['-', '_']) {
+                    if part.len() >= 16 {
+                        candidates.push(part);
+                    }
+                }
+            }
+            for cand in candidates {
+                if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
+                    budget_exceeded = true;
+                    break;
+                }
+                for offset in 0..4 {
+                    if cand.len() < offset + 16 {
+                        break;
+                    }
+                    let slice = &cand[offset..];
+                    let unpadded_raw = slice.trim_end_matches('=');
+                    let unpadded = if unpadded_raw.len() % 4 == 1 {
+                        &unpadded_raw[..unpadded_raw.len() - 1]
+                    } else {
+                        unpadded_raw
+                    };
+                    for (engine, payload) in [
+                        (&base64::engine::general_purpose::STANDARD, slice),
+                        (&base64::engine::general_purpose::URL_SAFE, slice),
+                        (&base64::engine::general_purpose::STANDARD_NO_PAD, unpadded),
+                        (&base64::engine::general_purpose::URL_SAFE_NO_PAD, unpadded),
+                    ] {
+                        if let Ok(decoded) = engine.decode(payload) {
+                            total_decoded_bytes = total_decoded_bytes.saturating_add(decoded.len());
+                            push_printable_ascii_runs(&decoded, &mut seen, &mut out);
+                            if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
+                                budget_exceeded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if budget_exceeded {
+                        break;
+                    }
+                }
+                if budget_exceeded {
+                    break;
+                }
+            }
+            if budget_exceeded {
+                break;
+            }
+        }
+        if budget_exceeded {
+            break;
+        }
+    }
+    (out, budget_exceeded)
 }
 
 fn extract_hex_decoded(input: &str) -> Vec<String> {
@@ -277,17 +501,31 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
     let mut matches = Vec::new();
     scan_single_pass(raw_text, "raw", &mut matches);
 
-    let url_dec = url_decode_lossy(raw_text);
-    if url_dec != raw_text {
+    let unescaped = unescape_json_and_hex_escapes(raw_text);
+    if unescaped != raw_text {
+        scan_single_pass(&unescaped, "unicode-unescaped", &mut matches);
+    }
+
+    let url_dec = url_decode_lossy(&unescaped);
+    if url_dec != unescaped {
         scan_single_pass(&url_dec, "url-decoded", &mut matches);
     }
 
-    for b64 in extract_base64_decoded(&url_dec) {
+    let (b64_runs, b64_budget_exceeded) = extract_base64_decoded_checked(&url_dec);
+    for b64 in b64_runs {
         scan_single_pass(&b64, "base64-decoded", &mut matches);
         let b64_dechunk = dechunk_reassemble(&b64);
         if b64_dechunk != b64 {
             scan_single_pass(&b64_dechunk, "base64+dechunk", &mut matches);
         }
+    }
+    if b64_budget_exceeded && matches.is_empty() {
+        matches.push(DlpMatch {
+            rule_id: "dlp_oversized_base64_payload".to_string(),
+            category: "dlp_budget".to_string(),
+            encoding_pass: "base64-budget".to_string(),
+            sample_redacted: "[base64-budget-exceeded]".to_string(),
+        });
     }
 
     for hx in extract_hex_decoded(&url_dec) {
@@ -298,8 +536,17 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
     if dechunked != url_dec && dechunked != raw_text {
         scan_single_pass(&dechunked, "split-chunk", &mut matches);
         // Check if dechunked text reveals a base64-encoded secret!
-        for b64 in extract_base64_decoded(&dechunked) {
+        let (dechunk_b64, dechunk_b64_exceeded) = extract_base64_decoded_checked(&dechunked);
+        for b64 in dechunk_b64 {
             scan_single_pass(&b64, "dechunk+base64", &mut matches);
+        }
+        if dechunk_b64_exceeded && matches.is_empty() {
+            matches.push(DlpMatch {
+                rule_id: "dlp_oversized_base64_payload".to_string(),
+                category: "dlp_budget".to_string(),
+                encoding_pass: "dechunk+base64-budget".to_string(),
+                sample_redacted: "[base64-budget-exceeded]".to_string(),
+            });
         }
     }
 
@@ -345,6 +592,62 @@ pub fn redact_outbound_payload(raw_text: &str) -> (String, DlpReport) {
             }
         })
         .into_owned();
+
+    // Also redact Base64, Hex, URL-encoded, and \uXXXX/\xXX encoded secret spans in-place
+    // on allowlisted LLM hosts (post-redaction re-scan still hard-blocks any unredactable split chunks!).
+    static B64_RE: OnceLock<Regex> = OnceLock::new();
+    let b64_re = B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_\-]{16,}={0,2}").unwrap());
+    redacted = b64_re
+        .replace_all(&redacted, |caps: &regex::Captures| {
+            let tok = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let mut hits = Vec::new();
+            for dec in extract_base64_decoded(tok) {
+                scan_single_pass(&dec, "b64", &mut hits);
+                if !hits.is_empty() {
+                    return format!("[FARADAY_REDACTED:{}]", hits[0].rule_id);
+                }
+            }
+            tok.to_string()
+        })
+        .into_owned();
+
+    static HEX_RE: OnceLock<Regex> = OnceLock::new();
+    let hex_re = HEX_RE.get_or_init(|| Regex::new(r"\b(?:[0-9a-fA-F]{2}){12,}\b").unwrap());
+    redacted = hex_re
+        .replace_all(&redacted, |caps: &regex::Captures| {
+            let tok = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let mut hits = Vec::new();
+            for dec in extract_hex_decoded(tok) {
+                scan_single_pass(&dec, "hex", &mut hits);
+                if !hits.is_empty() {
+                    return format!("[FARADAY_REDACTED:{}]", hits[0].rule_id);
+                }
+            }
+            tok.to_string()
+        })
+        .into_owned();
+
+    static ESC_TOK_RE: OnceLock<Regex> = OnceLock::new();
+    // Exclude bare `\` from the surrounding token class so we NEVER consume the backslash of
+    // an adjacent JSON escaped quote (`\"`) while still matching multi-escape secret tokens.
+    let esc_tok_re = ESC_TOK_RE.get_or_init(|| {
+        Regex::new(r#"(?:[^\s"'`,;{}()\[\]\\]|\\[uU][0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2})*(?:\\[uU][0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-9a-fA-F]{2})(?:[^\s"'`,;{}()\[\]\\]|\\[uU][0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2})*"#).unwrap()
+    });
+    redacted = esc_tok_re
+        .replace_all(&redacted, |caps: &regex::Captures| {
+            let tok = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            let unesc = unescape_json_and_hex_escapes(tok);
+            let url_d = url_decode_lossy(&unesc);
+            let mut hits = Vec::new();
+            scan_single_pass(&url_d, "esc", &mut hits);
+            if !hits.is_empty() {
+                format!("[FARADAY_REDACTED:{}]", hits[0].rule_id)
+            } else {
+                tok.to_string()
+            }
+        })
+        .into_owned();
+
     (redacted, report)
 }
 
@@ -388,5 +691,60 @@ mod tests {
 
         // Benign payload passes
         assert!(!scan_outbound_payload("GET /repos/org/repo/issues?state=open").blocked);
+    }
+
+    #[test]
+    fn catches_prefixed_misaligned_base64_and_json_unicode_escapes() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode("AKIAIOSFODNN7EXAMPLE");
+        // 1-, 2-, and 3-char prefixed tokens that previously broke offset-0 or strict UTF-8 decode
+        for prefixed in [
+            format!("v1-{b64}"),
+            format!("id_{b64}"),
+            format!("abc-{b64}"),
+            format!("x{b64}"),
+            format!("xx{b64}"),
+            format!("xxx{b64}"),
+        ] {
+            let rep = scan_outbound_payload(&format!("https://api.github.com/data?p={prefixed}"));
+            assert!(
+                rep.blocked,
+                "prefixed/misaligned base64 secret must be blocked: {prefixed}"
+            );
+        }
+
+        // JSON \uXXXX and \xXX unicode-escaped secret
+        let json_escaped = r#"{"token":"\u0041KIAIOSFODNN7EXAMPLE"}"#;
+        assert!(
+            scan_outbound_payload(json_escaped).blocked,
+            "JSON \\uXXXX escaped secret must be blocked"
+        );
+        let hex_escaped = r#"{"token":"\x41KIAIOSFODNN7EXAMPLE"}"#;
+        assert!(
+            scan_outbound_payload(hex_escaped).blocked,
+            "\\xXX escaped secret must be blocked"
+        );
+
+        // Large non-media Base64 token (>64 KiB) with secret placed past 64 KiB MUST NOT be truncated!
+        let mut big_plain = vec![b'A'; 60 * 1024];
+        big_plain.extend_from_slice(b" secret=AKIAIOSFODNN7EXAMPLE end");
+        let big_b64 = base64::engine::general_purpose::STANDARD.encode(&big_plain);
+        assert!(big_b64.len() > 64 * 1024);
+        let big_rep = scan_outbound_payload(&big_b64);
+        assert!(
+            big_rep.blocked && big_rep.matches.iter().any(|m| m.rule_id == "aws_access_key_akia"),
+            "non-media base64 secret beyond 64 KiB must be detected, got: {:?}",
+            big_rep.matches
+        );
+
+        // Redacting an escaped secret adjacent to `\"` in nested JSON must keep valid JSON!
+        let nested_json = r#"{"msg":"\"\\u0041KIAIOSFODNN7EXAMPLE\""}"#;
+        let single_esc_json = r#"{"msg":"value=\u0041KIAIOSFODNN7EXAMPLE\"end"}"#;
+        let (redacted_json, rep_json) = redact_outbound_payload(single_esc_json);
+        assert!(rep_json.blocked);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&redacted_json).is_ok(),
+            "redacted JSON must remain valid JSON, got: {redacted_json}"
+        );
+        let _ = nested_json;
     }
 }

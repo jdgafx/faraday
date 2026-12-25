@@ -7,11 +7,18 @@ set -eu
 
 REPO="${FARADAY_REPO:-jdgafx/faraday}"
 VERSION="${FARADAY_VERSION:-latest}"
-INSTALL_DIR="${FARADAY_INSTALL_DIR:-$HOME/.local/bin}"
+if [ -n "${FARADAY_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$FARADAY_INSTALL_DIR"
+  INSTALL_DIR_EXPLICIT=1
+else
+  INSTALL_DIR="$HOME/.local/bin"
+  INSTALL_DIR_EXPLICIT=0
+fi
 AUTO_YES=0
 SKIP_DEPS=0
 SKIP_SELFTEST=0
 FROM_SOURCE=0
+CONFIGURE_APPARMOR=0
 NO_SETUP="${FARADAY_NO_SETUP:-0}"
 
 usage() {
@@ -19,14 +26,15 @@ usage() {
 Faraday Installer (Linux / macOS / WSL2)
 
 Options:
-  --version <tag>     Release tag to install (default: latest)
-  --dir <path>        Binary destination directory (default: ~/.local/bin)
-  --yes, -y           Non-interactive: install OS deps without prompting
-  --skip-deps         Skip bubblewrap / AppArmor dependency installation
-  --skip-selftest     Skip post-install `faraday doctor` + `faraday selftest`
-  --no-setup          Skip interactive `faraday setup` prompt after install
-  --from-source       Build from source with cargo if release binary unavailable
-  -h, --help          Show this help
+  --version <tag>       Release tag to install (default: latest)
+  --dir <path>          Binary destination directory (default: ~/.local/bin)
+  --yes, -y             Non-interactive: install OS deps without prompting
+  --skip-deps           Skip bubblewrap dependency installation
+  --configure-apparmor  Opt-in: install a scoped AppArmor profile for faraday -> bwrap on Ubuntu 24.04+
+  --skip-selftest       Skip post-install `faraday doctor` + `faraday selftest`
+  --no-setup            Skip interactive `faraday setup` prompt after install
+  --from-source         Explicitly build from source via cargo (requires rust/cargo)
+  -h, --help            Show this help
 EOF
 }
 
@@ -41,9 +49,11 @@ while [ "$#" -gt 0 ]; do
       shift
       [ "$#" -gt 0 ] || { echo "[faraday] --dir requires an argument" >&2; exit 2; }
       INSTALL_DIR="$1"
+      INSTALL_DIR_EXPLICIT=1
       ;;
     --yes|-y) AUTO_YES=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
+    --configure-apparmor) CONFIGURE_APPARMOR=1 ;;
     --skip-selftest) SKIP_SELFTEST=1 ;;
     --no-setup) NO_SETUP=1 ;;
     --from-source) FROM_SOURCE=1 ;;
@@ -53,13 +63,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "$CONFIGURE_APPARMOR" -eq 1 ] && [ "$INSTALL_DIR_EXPLICIT" -eq 0 ]; then
+  INSTALL_DIR="/usr/local/bin"
+fi
+
 log() { printf '[faraday] %s\n' "$*"; }
 warn() { printf '[faraday WARN] %s\n' "$*" >&2; }
 die() { printf '[faraday ERROR] %s\n' "$*" >&2; exit 1; }
 
 validate_inputs() {
   case "$REPO" in
-    *[!A-Za-z0-9._/-]*|""|*..*|/*|*/)
+    *[!A-Za-z0-9._/-]*|""|-*|*-/*|*/-*|*..*|/*|*/|*/*/*)
       die "Invalid --repo '$REPO' (expected owner/repo)"
       ;;
     */*) ;;
@@ -67,8 +81,15 @@ validate_inputs() {
   esac
   case "$VERSION" in
     latest) ;;
-    *[!A-Za-z0-9._-]*|"")
-      die "Invalid --version '$VERSION' (allowed: latest or [A-Za-z0-9._-]+)"
+    -*|*[!A-Za-z0-9._-]*|"")
+      die "Invalid --version '$VERSION' (allowed: latest or [A-Za-z0-9][A-Za-z0-9._-]*)"
+      ;;
+  esac
+  nl='
+'
+  case "$INSTALL_DIR" in
+    ""|*"$nl"*|*[\"\'\`\$\\\;\|\&\<\>\(\)\{\}\!\*\?\[\]]*)
+      die "Invalid --dir '$INSTALL_DIR' (contains unsafe shell metacharacters)"
       ;;
   esac
 }
@@ -141,68 +162,118 @@ install_linux_deps() {
     fi
   fi
 
-  # Verify live bwrap unprivileged pid+net namespace support; on Ubuntu 24.04+ AppArmor
-  # can block unprivileged userns or loopback RTM_NEWADDR inside bwrap --unshare-net.
-  if need_cmd bwrap; then
-    if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
-      if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-        val="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
-        if [ "$val" = "1" ]; then
-          bwrap_bin="$(command -v bwrap 2>/dev/null || echo /usr/bin/bwrap)"
-          if [ "$(id -u)" -eq 0 ] || need_cmd sudo; then
-            if [ -f /etc/apparmor.d/bwrap ]; then
-              log "Detected Ubuntu AppArmor userns restriction — merging scoped capability/userns rules into /etc/apparmor.d/local/bwrap..."
-              tmp_local="$(mktemp)"
-              if [ -f /etc/apparmor.d/local/bwrap ]; then
-                run_root cat /etc/apparmor.d/local/bwrap >"$tmp_local" 2>/dev/null || true
-              fi
-              for rule in 'userns,' 'capability net_admin,' 'network,'; do
-                if ! grep -Fqx "$rule" "$tmp_local" 2>/dev/null; then
-                  printf '%s\n' "$rule" >>"$tmp_local"
-                fi
-              done
-              run_root mkdir -p /etc/apparmor.d/local
-              run_root install -m 0644 "$tmp_local" /etc/apparmor.d/local/bwrap
-              rm -f "$tmp_local"
-              if need_cmd apparmor_parser; then
-                run_root apparmor_parser -r /etc/apparmor.d/bwrap || true
-              fi
-            else
-              profile_path="/etc/apparmor.d/faraday-bwrap"
-              log "Detected Ubuntu AppArmor userns restriction — installing scoped profile at $profile_path..."
-              tmp_prof="$(mktemp)"
-              cat >"$tmp_prof" <<EOF
+}
+
+configure_apparmor_if_requested() {
+  faraday_bin="$1"
+  need_cmd bwrap || return 0
+  if bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
+    return 0
+  fi
+  [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || return 0
+  val="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
+  [ "$val" = "1" ] || return 0
+
+  if [ "$CONFIGURE_APPARMOR" -ne 1 ]; then
+    warn "Ubuntu AppArmor userns restriction is active and blocks 'bwrap --unshare-net'."
+    warn "Faraday refuses to weaken global /usr/bin/bwrap or host-wide sysctl settings automatically."
+    warn "Re-run with '--configure-apparmor' to install Faraday root-owned at '/usr/local/bin/faraday' with an opt-in AppArmor profile at /etc/apparmor.d/faraday -> child faraday_bwrap subprofile."
+    return 0
+  fi
+
+  bwrap_bin="$(command -v bwrap 2>/dev/null || echo /usr/bin/bwrap)"
+  if [ "$(id -u)" -ne 0 ] && ! need_cmd sudo; then
+    die "--configure-apparmor requested but sudo/root is unavailable"
+  fi
+  # Refuse to attach a privileged AppArmor profile to a non-root-owned, symlinked, or
+  # group/world-writable binary or any group/world-writable/non-root ancestor directory
+  # for BOTH faraday_bin and bwrap_bin (otherwise an unprivileged user can replace either binary
+  # and inherit userns/net_admin/sys_admin via the child faraday_bwrap subprofile).
+  need_cmd readlink || die "--configure-apparmor requires 'readlink' to canonicalize binary path"
+  verify_root_binary() {
+    target_label="$1"
+    target_bin="$2"
+    [ -f "$target_bin" ] && [ ! -L "$target_bin" ] \
+      || die "--configure-apparmor refused: ${target_label} '${target_bin}' must be a regular root-owned file"
+    resolved_bin="$(readlink -f "$target_bin" 2>/dev/null || true)"
+    [ -n "$resolved_bin" ] && [ -f "$resolved_bin" ] && [ ! -L "$resolved_bin" ] \
+      || die "--configure-apparmor refused: failed to resolve canonical regular file path for ${target_label}"
+    case "$resolved_bin" in
+      *[[:space:]\"\{\}\\]*)
+        die "--configure-apparmor refused: ${target_label} path '${resolved_bin}' contains unsafe AppArmor characters"
+        ;;
+    esac
+    t_uid="$(stat -c '%u' "$resolved_bin" 2>/dev/null || true)"
+    [ "$t_uid" = "0" ] \
+      || die "--configure-apparmor refused: ${target_label} '${resolved_bin}' is owned by uid '${t_uid:-unknown}' (must be owned by root / uid 0)"
+    t_perm="$(stat -c '%A' "$resolved_bin" 2>/dev/null || true)"
+    case "$t_perm" in
+      -????-??-?) ;;
+      *)
+        die "--configure-apparmor refused: ${target_label} '${resolved_bin}' has unsafe permissions '${t_perm:-unknown}' (must not be group- or world-writable)"
+        ;;
+    esac
+    anc="$(dirname "$resolved_bin")"
+    while :; do
+      [ -d "$anc" ] && [ ! -L "$anc" ] \
+        || die "--configure-apparmor refused: ancestor '${anc}' is not a real directory"
+      anc_uid="$(stat -c '%u' "$anc" 2>/dev/null || true)"
+      [ "$anc_uid" = "0" ] \
+        || die "--configure-apparmor refused: ancestor directory '${anc}' is owned by uid '${anc_uid:-unknown}' (must be owned by root / uid 0)"
+      anc_perm="$(stat -c '%A' "$anc" 2>/dev/null || true)"
+      case "$anc_perm" in
+        d????-??-?) ;;
+        *)
+          die "--configure-apparmor refused: ancestor directory '${anc}' has unsafe permissions '${anc_perm:-unknown}' (must not be group- or world-writable)"
+          ;;
+      esac
+      [ "$anc" = "/" ] && break
+      anc="$(dirname "$anc")"
+    done
+    printf '%s\n' "$resolved_bin"
+  }
+  faraday_bin="$(verify_root_binary "faraday" "$faraday_bin")"
+  bwrap_bin="$(verify_root_binary "bwrap" "$bwrap_bin")"
+  # Scope userns/net_admin strictly to bwrap invoked as a child of `${faraday_bin}` (never unconfined global /usr/bin/bwrap).
+  profile_path="/etc/apparmor.d/faraday"
+  log "Installing opt-in AppArmor profile scoped to ${faraday_bin} -> ${bwrap_bin} at ${profile_path}..."
+  tmp_prof="$(mktemp)"
+  cat >"$tmp_prof" <<EOF
 abi <abi/4.0>,
 include <tunables/global>
 
-profile faraday-bwrap ${bwrap_bin} flags=(unconfined) {
-  userns,
-  capability net_admin,
+profile faraday ${faraday_bin} {
+  include <abstractions/base>
+  file,
   network,
-  include if exists <local/faraday-bwrap>
+  signal,
+  ptrace (trace) peer=faraday//faraday_bwrap,
+  ${bwrap_bin} cx -> faraday_bwrap,
+
+  profile faraday_bwrap {
+    include <abstractions/base>
+    userns,
+    capability net_admin,
+    capability sys_admin,
+    capability setuid,
+    capability setgid,
+    capability dac_override,
+    network,
+    mount,
+    umount,
+    pivot_root,
+    file,
+    signal,
+    /** Ux,
+  }
 }
 EOF
-              run_root install -m 0644 "$tmp_prof" "$profile_path"
-              rm -f "$tmp_prof"
-              if need_cmd apparmor_parser; then
-                run_root apparmor_parser -r "$profile_path" || true
-              fi
-            fi
-
-            # Re-verify live bwrap --unshare-net; NEVER disable host-wide AppArmor userns sysctl automatically.
-            if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid --unshare-net -- /bin/true >/dev/null 2>&1; then
-              warn "Scoped AppArmor profile did not unblock 'bwrap --unshare-net' on this kernel (Ubuntu LP#2069526)."
-              warn "Faraday will NOT weaken host-wide sysctl settings automatically."
-              warn "Inspect '/etc/apparmor.d/bwrap' or '/etc/apparmor.d/faraday-bwrap' and reload via 'sudo apparmor_parser -r <profile>',"
-              warn "or explicitly opt in on a dedicated dev box with: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
-            fi
-          else
-            warn "bwrap --unshare-net blocked by AppArmor and sudo unavailable; run with sudo or configure AppArmor for bwrap"
-          fi
-        fi
-      fi
-    fi
+  run_root install -m 0644 "$tmp_prof" "$profile_path"
+  rm -f "$tmp_prof"
+  if ! need_cmd apparmor_parser; then
+    die "--configure-apparmor requires apparmor_parser to load ${profile_path} (fail-closed)"
   fi
+  run_root apparmor_parser -r "$profile_path" || die "apparmor_parser failed to load ${profile_path} (fail-closed)"
 }
 
 verify_sha256() {
@@ -231,7 +302,7 @@ resolve_version() {
   tag="$(curl -fsSL "$api_url" 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
   if [ -n "$tag" ]; then
     case "$tag" in
-      *[!A-Za-z0-9._-]*)
+      -*|*[!A-Za-z0-9._-]*)
         die "Invalid release tag '$tag' returned by GitHub API"
         ;;
     esac
@@ -239,48 +310,63 @@ resolve_version() {
   echo "$tag"
 }
 
+place_faraday_binary() {
+  src_bin="$1"
+  if [ "$CONFIGURE_APPARMOR" -eq 1 ]; then
+    run_root mkdir -p "$INSTALL_DIR"
+    run_root install -m 0755 -o 0 -g 0 "$src_bin" "${INSTALL_DIR}/faraday"
+  elif [ -d "$INSTALL_DIR" ] && [ ! -w "$INSTALL_DIR" ]; then
+    run_root install -m 0755 -o 0 -g 0 "$src_bin" "${INSTALL_DIR}/faraday"
+  else
+    mkdir -p "$INSTALL_DIR"
+    install -m 0755 "$src_bin" "${INSTALL_DIR}/faraday"
+  fi
+}
+
 install_binary() {
   target="$(detect_target)"
-  mkdir -p "$INSTALL_DIR"
 
   if [ "$FROM_SOURCE" -eq 0 ]; then
     need_cmd curl || die "curl is required to download Faraday"
     tag="$(resolve_version)"
-    if [ -n "$tag" ]; then
-      base_url="https://github.com/${REPO}/releases/download/${tag}"
-      archive="faraday-${tag}-${target}.tar.gz"
-      tmpdir="$(mktemp -d)"
-      trap 'rm -rf "$tmpdir"' EXIT
+    [ -n "$tag" ] || die "Unable to resolve a published GitHub release for ${REPO} (refusing silent unverified source fallback; pass --from-source explicitly to build from source)"
+    base_url="https://github.com/${REPO}/releases/download/${tag}"
+    archive="faraday-${tag}-${target}.tar.gz"
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "$tmpdir"' EXIT
 
-      log "Downloading Faraday ${tag} (${target})..."
-      if curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" \
-         && curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"; then
-        verify_sha256 "${tmpdir}/${archive}" "${tmpdir}/SHA256SUMS.txt"
-        tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
-        bin_found="$(find "$tmpdir" -maxdepth 3 -type f -name faraday | head -n 1)"
-        [ -n "$bin_found" ] || die "Release archive did not contain 'faraday' binary"
-        install -m 0755 "$bin_found" "${INSTALL_DIR}/faraday"
-        if [ "$(uname -s)" = "Darwin" ] && need_cmd xattr; then
-          xattr -d com.apple.quarantine "${INSTALL_DIR}/faraday" 2>/dev/null || true
-        fi
-        log "Installed Faraday to ${INSTALL_DIR}/faraday"
-        return 0
-      fi
-      warn "Prebuilt release '${archive}' not found; checking cargo source fallback..."
-    else
-      warn "No published GitHub release found yet for ${REPO}; checking cargo source fallback..."
+    log "Downloading Faraday ${tag} (${target})..."
+    curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" \
+      || die "Failed to download release archive ${base_url}/${archive} (refusing silent unverified source fallback; pass --from-source explicitly)"
+    curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt" \
+      || die "Failed to download ${base_url}/SHA256SUMS.txt (fail-closed: refusing unverified binary)"
+    verify_sha256 "${tmpdir}/${archive}" "${tmpdir}/SHA256SUMS.txt"
+    tar -xzf "${tmpdir}/${archive}" -C "$tmpdir"
+    bin_found="$(find "$tmpdir" -maxdepth 3 -type f -name faraday | head -n 1)"
+    [ -n "$bin_found" ] || die "Release archive did not contain 'faraday' binary"
+    place_faraday_binary "$bin_found"
+    if [ "$(uname -s)" = "Darwin" ] && need_cmd xattr; then
+      xattr -d com.apple.quarantine "${INSTALL_DIR}/faraday" 2>/dev/null || true
     fi
-  fi
-
-  if need_cmd cargo; then
-    log "Building Faraday from source via cargo..."
-    cargo install --git "https://github.com/${REPO}.git" --bin faraday --locked --root "${INSTALL_DIR%/bin}" \
-      || die "cargo install failed"
-    log "Built and installed Faraday to ${INSTALL_DIR}/faraday"
+    log "Installed Faraday to ${INSTALL_DIR}/faraday"
     return 0
   fi
 
-  die "No release binary available for ${target} and 'cargo' is not installed. See https://github.com/${REPO}/releases"
+  need_cmd cargo || die "--from-source requested but 'cargo' is not installed"
+  src_root="$(mktemp -d)"
+  trap 'rm -rf "$src_root"' EXIT
+  if [ "$VERSION" != "latest" ]; then
+    log "Building Faraday ${VERSION} from source via cargo..."
+    cargo install --git "https://github.com/${REPO}.git" --tag "$VERSION" --bin faraday --locked --root "$src_root" \
+      || die "cargo install --tag ${VERSION} failed"
+  else
+    log "Building Faraday from source (default branch) via cargo..."
+    cargo install --git "https://github.com/${REPO}.git" --bin faraday --locked --root "$src_root" \
+      || die "cargo install failed"
+  fi
+  [ -x "${src_root}/bin/faraday" ] || die "cargo install did not produce ${src_root}/bin/faraday"
+  place_faraday_binary "${src_root}/bin/faraday"
+  log "Built and installed Faraday to ${INSTALL_DIR}/faraday"
 }
 
 ensure_path_hint() {
@@ -317,14 +403,17 @@ main() {
   ensure_path_hint
 
   faraday_bin="${INSTALL_DIR}/faraday"
+  if [ "$os" = "Linux" ]; then
+    configure_apparmor_if_requested "$faraday_bin"
+  fi
   "$faraday_bin" --version
 
   if [ "$SKIP_SELFTEST" -eq 0 ]; then
     log "Running host readiness check (faraday doctor)..."
-    "$faraday_bin" doctor || true
+    "$faraday_bin" doctor || die "faraday doctor reported host readiness failure (re-run with --skip-selftest only if you accept degraded checks)"
     if [ "$os" = "Linux" ]; then
       log "Running 12-point live red-team selftest (ephemeral temp dirs; zero host writes)..."
-      "$faraday_bin" selftest || warn "Selftest reported a failure — inspect output above or run 'faraday doctor'"
+      "$faraday_bin" selftest || die "faraday selftest failed — containment is NOT verified on this host"
     fi
   fi
 

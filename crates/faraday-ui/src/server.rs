@@ -78,17 +78,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn extract_cookie_token(req: &Request<Incoming>) -> Option<String> {
+fn has_valid_cookie_token(req: &Request<Incoming>, expected: &str) -> bool {
+    let mut matched = false;
     for hdr in req.headers().get_all(COOKIE) {
         let Ok(s) = hdr.to_str() else { continue };
         for part in s.split(';') {
             let trimmed = part.trim();
             if let Some(val) = trimmed.strip_prefix("faraday_ui_token=") {
-                return Some(val.trim().to_string());
+                if ct_eq(val.trim().as_bytes(), expected.as_bytes()) {
+                    matched = true;
+                }
             }
         }
     }
-    None
+    matched
 }
 
 fn has_valid_session_token(req: &Request<Incoming>, expected: &str) -> bool {
@@ -99,12 +102,7 @@ fn has_valid_session_token(req: &Request<Incoming>, expected: &str) -> bool {
             }
         }
     }
-    if let Some(cookie_val) = extract_cookie_token(req) {
-        if ct_eq(cookie_val.as_bytes(), expected.as_bytes()) {
-            return true;
-        }
-    }
-    false
+    has_valid_cookie_token(req, expected)
 }
 
 fn is_json_content_type(req: &Request<Incoming>) -> bool {
@@ -171,7 +169,7 @@ fn is_allowed_host(host_hdr: &str, port: u16) -> bool {
         "127.0.0.1".to_string(),
         "localhost".to_string(),
     ];
-    allowed.iter().any(|a| h == *a)
+    allowed.contains(&h)
 }
 
 fn is_allowed_origin(origin_hdr: &str, port: u16) -> bool {
@@ -294,6 +292,16 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
 
+    // 3. Require the per-session 256-bit token on ALL `/api/*` routes (both GET and POST)
+    //    so unauthenticated local processes/UIDs cannot read live telemetry, `$FARADAY_HOME`,
+    //    policy contents, or SSE streams.
+    if path.starts_with("/api/") && !has_valid_session_token(&req, &state.session_token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "unauthorized: open the tokenized http://127.0.0.1:<port>/?token=... URL printed by 'faraday ui' (or supply X-Faraday-Token)" }),
+        );
+    }
+
     match (method, path.as_str()) {
         (Method::GET, "/") | (Method::GET, "/index.html") => {
             if let Some(tok) = query_token(query.as_deref()) {
@@ -319,13 +327,26 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
             html_response(INDEX_HTML)
         }
         (Method::GET, "/api/overview") => {
-            let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
+            let home_dir = state.cfg.faraday_home.clone();
+            let ws_root = state.cfg.workspace_root.clone();
             let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-            let dry_run_json: Value = dry_run_summary(&cur_policy, &state.cfg.workspace_root, false)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(Value::Null);
-            let tls_status = tls_inspection_status(&state.cfg.faraday_home);
+            let cur_policy_c = cur_policy.clone();
+            let Ok((telemetry, dry_run_json, tls_status)) = tokio::task::spawn_blocking(move || {
+                let telemetry = collect_live_telemetry(&home_dir);
+                let dry_run_json: Value = dry_run_summary(&cur_policy_c, &ws_root, false)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(Value::Null);
+                let tls_status = tls_inspection_status(&home_dir);
+                (telemetry, dry_run_json, tls_status)
+            })
+            .await
+            else {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "overview telemetry task failed" }),
+                );
+            };
             let running = *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
             let last_st = state.last_selftest.lock().unwrap_or_else(|e| e.into_inner()).clone();
             json_response(
@@ -346,11 +367,25 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
             )
         }
         (Method::GET, "/api/audit") => {
-            let telemetry = collect_live_telemetry(&state.cfg.faraday_home);
+            let home_dir = state.cfg.faraday_home.clone();
+            let Ok(telemetry) = tokio::task::spawn_blocking(move || collect_live_telemetry(&home_dir)).await else {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "audit telemetry task failed" }),
+                );
+            };
             json_response(StatusCode::OK, serde_json::to_value(telemetry).unwrap_or(Value::Null))
         }
         (Method::POST, "/api/verify-receipts") => {
-            let rep = verify_home_receipts(&state.cfg.faraday_home);
+            let home_dir = state.cfg.faraday_home.clone();
+            let rep = tokio::task::spawn_blocking(move || verify_home_receipts(&home_dir))
+                .await
+                .unwrap_or_else(|_| faraday_core::VerificationReport {
+                    total_receipts: 0,
+                    valid_receipts: 0,
+                    invalid_receipts: 0,
+                    errors: vec!["verification task failed".to_string()],
+                });
             json_response(StatusCode::OK, serde_json::to_value(rep).unwrap_or(Value::Null))
         }
         (Method::GET, "/api/policy") => {
@@ -406,10 +441,23 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
 }
 
 fn atomic_write_policy(workspace_root: &Path, yaml: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
     let target = workspace_root.join("faraday.yaml");
-    let tmp = workspace_root.join(format!(".faraday.yaml.tmp.{}", std::process::id()));
-    fs::write(&tmp, yaml)?;
-    fs::rename(&tmp, &target)?;
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlinked faraday.yaml",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(workspace_root)?;
+    tmp.write_all(yaml.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target).map_err(|e| e.error)?;
     Ok(target)
 }
 
@@ -582,8 +630,8 @@ fn handle_setup_status(state: Arc<UiState>) -> Response<RespBody> {
     let hooks = json!({
         "claude": ws.join(".claude/settings.json").is_file(),
         "cursor": ws.join(".cursor/hooks.json").is_file(),
-        "agy": ws.join(".antigravity/hooks.json").is_file(),
-        "omp": ws.join(".omp/hooks.json").is_file(),
+        "agy": ws.join(".agents/hooks.json").is_file(),
+        "omp": ws.join(".omp/hooks/pre/faraday.ts").is_file(),
     });
 
     json_response(
@@ -728,7 +776,15 @@ async fn handle_setup_install_controls(
     };
 
     let mut installed_hooks = Vec::new();
+    let mut warnings = Vec::new();
+    let wants_claude = payload.hooks.iter().any(|h| h == "claude");
     for h in &payload.hooks {
+        if h == "cursor" && wants_claude {
+            warnings.push(
+                "Skipped .cursor/hooks.json because .claude/settings.json is selected (Cursor auto-loads Claude-format hooks).".to_string(),
+            );
+            continue;
+        }
         let fmt = match h.as_str() {
             "claude" => HookFormat::Claude,
             "cursor" => HookFormat::Cursor,
@@ -742,7 +798,10 @@ async fn handle_setup_install_controls(
             }
         };
         match install_hook(&state.cfg.workspace_root, fmt, &state.cfg.faraday_bin) {
-            Ok((dest, _)) => installed_hooks.push(dest.display().to_string()),
+            Ok((dest, w)) => {
+                installed_hooks.push(dest.display().to_string());
+                warnings.extend(w);
+            }
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -775,6 +834,7 @@ async fn handle_setup_install_controls(
         json!({
             "ok": true,
             "installed_hooks": installed_hooks,
+            "warnings": warnings,
             "shims_installed": shims_installed,
             "shims_dir": shims_dir_out
         }),
@@ -913,7 +973,10 @@ fn handle_sse_stream(state: Arc<UiState>) -> Response<RespBody> {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             interval.tick().await;
-            let snap = collect_live_telemetry(&state.cfg.faraday_home);
+            let home_dir = state.cfg.faraday_home.clone();
+            let Ok(snap) = tokio::task::spawn_blocking(move || collect_live_telemetry(&home_dir)).await else {
+                break;
+            };
             let running = *state.selftest_running.lock().unwrap_or_else(|e| e.into_inner());
             let payload = json!({
                 "telemetry": snap,
@@ -1069,9 +1132,13 @@ mod tests {
         assert!(ok_hook.starts_with("HTTP/1.1 200 OK"), "got {ok_hook}");
         assert!(ok_hook.contains("\"allow\":false"), "got {ok_hook}");
 
-        // 7. Legitimate MDM API returns all 9 harnesses
-        let mdm = http_raw(addr, &format!("GET /api/mdm HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
-        assert!(mdm.starts_with("HTTP/1.1 200 OK"));
+        // 7a. Unauthenticated GET /api/* is rejected (401) to prevent local UID telemetry disclosure
+        let unauth_get = http_raw(addr, &format!("GET /api/overview HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
+        assert!(unauth_get.starts_with("HTTP/1.1 401"), "got {unauth_get}");
+
+        // 7b. Legitimate authenticated MDM API returns all 9 harnesses
+        let mdm = http_raw(addr, &format!("GET /api/mdm HTTP/1.1\r\nHost: {host}\r\nX-Faraday-Token: {token}\r\nConnection: close\r\n\r\n")).await;
+        assert!(mdm.starts_with("HTTP/1.1 200 OK"), "got {mdm}");
         assert!(mdm.contains("claude-code"));
         assert!(mdm.contains("agent-plugins-1.1.0"));
 
@@ -1102,8 +1169,8 @@ mod tests {
         let no_host = http_raw(addr, "GET /api/overview HTTP/1.1\r\nConnection: close\r\n\r\n").await;
         assert!(no_host.starts_with("HTTP/1.1 403"), "got {no_host}");
 
-        // 11. Setup status returns all 11 agent slots
-        let st = http_raw(addr, &format!("GET /api/setup/status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")).await;
+        // 11. Setup status returns all 11 agent slots when authenticated
+        let st = http_raw(addr, &format!("GET /api/setup/status HTTP/1.1\r\nHost: {host}\r\nCookie: faraday_ui_token={token}\r\nConnection: close\r\n\r\n")).await;
         assert!(st.starts_with("HTTP/1.1 200 OK"), "got {st}");
         assert!(st.contains("\"claude\"") && st.contains("\"agy\"") && st.contains("\"aider\""));
 
