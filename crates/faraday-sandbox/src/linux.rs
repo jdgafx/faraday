@@ -472,20 +472,35 @@ fn build_repo_deny_globset(policy: &Policy) -> Result<GlobSet> {
 }
 
 /// Recursively collect existing repo-relative files matching `deny_read_write` patterns.
-fn find_masked_repo_files(workspace: &Path, globset: &GlobSet) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn find_masked_repo_files(
+    workspace: &Path,
+    globset: &GlobSet,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let mut matches = Vec::new();
+    let mut denied_dirs = Vec::new();
     let mut symlink_matches = Vec::new();
-    walk_repo(workspace, workspace, globset, &mut matches, &mut symlink_matches);
+    walk_repo(
+        workspace,
+        workspace,
+        globset,
+        false,
+        &mut matches,
+        &mut denied_dirs,
+        &mut symlink_matches,
+    );
     matches.sort();
+    denied_dirs.sort();
     symlink_matches.sort();
-    (matches, symlink_matches)
+    (matches, denied_dirs, symlink_matches)
 }
 
 fn walk_repo(
     root: &Path,
     dir: &Path,
     globset: &GlobSet,
+    force_deny: bool,
     out: &mut Vec<PathBuf>,
+    denied_dirs: &mut Vec<PathBuf>,
     symlinks: &mut Vec<PathBuf>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -495,30 +510,38 @@ fn walk_repo(
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            "target" | "node_modules" | ".venv" | "venv" | "vendor"
-        ) {
+        if !force_deny
+            && matches!(
+                name_str.as_ref(),
+                "target" | "node_modules" | ".venv" | "venv" | "vendor"
+            )
+        {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let is_git_objects = rel == Path::new(".git/objects") || rel == Path::new(".git/logs");
-        if is_git_objects {
+        if !force_deny && is_git_objects {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if globset.is_match(rel) && !is_safe_env_template(&name_str) {
+        let matched = force_deny || (globset.is_match(rel) && !is_safe_env_template(&name_str));
+        if matched {
             if ft.is_symlink() {
                 symlinks.push(path);
             } else if ft.is_file() {
                 out.push(path);
+            } else if ft.is_dir() {
+                if !force_deny {
+                    denied_dirs.push(path.clone());
+                }
+                walk_repo(root, &path, globset, true, out, denied_dirs, symlinks);
             }
         } else if ft.is_dir() {
-            walk_repo(root, &path, globset, out, symlinks);
+            walk_repo(root, &path, globset, false, out, denied_dirs, symlinks);
         }
     }
 }
@@ -881,11 +904,14 @@ pub fn build_dry_run_report(
     let bwrap = find_bwrap()?;
     let landlock_abi = probe_landlock_abi().ok();
     let globset = build_repo_deny_globset(policy)?;
-    let (masked_paths, _) = find_masked_repo_files(workspace_root, &globset);
-    let masked: Vec<String> = masked_paths
+    let (masked_paths, denied_dirs, _) = find_masked_repo_files(workspace_root, &globset);
+    let mut masked: Vec<String> = masked_paths
         .into_iter()
+        .chain(denied_dirs)
         .filter_map(|p| p.strip_prefix(workspace_root).ok().map(|r| r.display().to_string()))
         .collect();
+    masked.sort();
+    masked.dedup();
 
     Ok(DryRunReport {
         backend: "linux-bwrap-landlock-seccomp".to_string(),
@@ -1720,6 +1746,9 @@ pub fn run_linux_sandbox_full(
     let sentinel_000 = sentinel_dir.path().join("secret_mask_000");
     File::create(&sentinel_000)?;
     fs::set_permissions(&sentinel_000, fs::Permissions::from_mode(0o000))?;
+    let sentinel_000_dir = sentinel_dir.path().join("secret_dir_mask_000");
+    fs::create_dir(&sentinel_000_dir)?;
+    fs::set_permissions(&sentinel_000_dir, fs::Permissions::from_mode(0o000))?;
 
     // Separate TempDir exclusively for inner_spec.json (read + unlinked by _exec-inner before agent runs).
     let spec_dir = tempfile::tempdir()
@@ -2075,21 +2104,58 @@ pub fn run_linux_sandbox_full(
 
     // Recursively lock git submodule & worktree configs AND hooks (`.git/modules/**/config`,
     // `.git/modules/**/hooks`, `.git/worktrees/*/config`, `config.worktree`) read-only.
-    let mut git_sub_queue: Vec<PathBuf> = vec![
+    // Never follow symlinks during traversal (prevents binding host files or symlink-cycle hangs).
+    let mut git_sub_queue: Vec<PathBuf> = Vec::new();
+    for root_sub in [
         workspace_root.join(".git/modules"),
         workspace_root.join(".git/worktrees"),
-    ];
+    ] {
+        if let Ok(meta) = fs::symlink_metadata(&root_sub) {
+            if meta.file_type().is_symlink() {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing symlinked git metadata directory '{}'",
+                    root_sub.display()
+                )));
+            }
+            if meta.is_dir() {
+                git_sub_queue.push(root_sub);
+            }
+        }
+    }
+    let mut visited_git_dirs: std::collections::HashSet<(u64, u64)> =
+        std::collections::HashSet::new();
     while let Some(dir) = git_sub_queue.pop() {
+        let Ok(dmeta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+            continue;
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !visited_git_dirs.insert((dmeta.dev(), dmeta.ino())) {
+                continue;
+            }
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for e in entries.flatten() {
             let p = e.path();
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
             let name = e.file_name();
             let name_s = name.to_string_lossy();
+            if ft.is_symlink() {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing symlinked git metadata path '{}'",
+                    p.display()
+                )));
+            }
             if matches!(name_s.as_ref(), "config" | "config.worktree" | "hooks") {
                 cmd.arg("--ro-bind").arg(&p).arg(&p);
-            } else if p.is_dir() && !matches!(name_s.as_ref(), "objects" | "logs" | "refs") {
+            } else if ft.is_dir() && !matches!(name_s.as_ref(), "objects" | "logs" | "refs") {
                 git_sub_queue.push(p);
             }
         }
@@ -2225,7 +2291,8 @@ pub fn run_linux_sandbox_full(
     // any newly planted secret file is caught and quarantined by post-run integrity verification.
     // Fail closed if any matched secret path is a symlink (MS_BIND follows symlinks and would crash or mask the wrong target).
     let globset = build_repo_deny_globset(policy)?;
-    let (secret_paths, symlink_secrets) = find_masked_repo_files(workspace_root, &globset);
+    let (secret_paths, denied_dirs, symlink_secrets) =
+        find_masked_repo_files(workspace_root, &globset);
     if !symlink_secrets.is_empty() {
         let listed: Vec<String> = symlink_secrets
             .iter()
@@ -2236,8 +2303,14 @@ pub fn run_linux_sandbox_full(
             listed.join(", ")
         )));
     }
-    for secret_path in secret_paths {
-        cmd.arg("--ro-bind").arg(&sentinel_000).arg(&secret_path);
+    for secret_path in &secret_paths {
+        if denied_dirs.iter().any(|d| secret_path.starts_with(d)) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg(&sentinel_000).arg(secret_path);
+    }
+    for denied_dir in &denied_dirs {
+        cmd.arg("--ro-bind").arg(&sentinel_000_dir).arg(denied_dir);
     }
 
     // Mount Faraday runtime helper (RO), ephemeral spec dir (RW only for _exec-inner unlink),
@@ -2350,12 +2423,13 @@ pub fn run_linux_sandbox_full(
     // Release stub guards and run post-run VFS parent-directory rename / unmask integrity checks
     // atomically under `with_stub_lock`, ignoring any stubs still actively held by concurrent sessions
     // and never quarantining manifest stubs.
+    let mut integrity_errors: Vec<String> = Vec::new();
     if let (Some(ov), Some(ref before_ov), Some(ref mut ov_guard)) = (
         sandbox_home_overlay,
         &before_overlay_digests,
         &mut overlay_stub_guard,
     ) {
-        ov_guard.finish_and_check(|active_stubs| {
+        if let Err(e) = ov_guard.finish_and_check(|active_stubs| {
             let tampered_ov: Vec<PathBuf> = crate::detect_tampered_protected_subpaths_excluding(
                 ov,
                 &overlay_subpaths,
@@ -2378,9 +2452,12 @@ pub fn run_linux_sandbox_full(
                 )));
             }
             Ok(())
-        })?;
+        }) {
+            integrity_errors.push(e.to_string());
+        }
     }
-    stub_guard.finish_and_check(|active_stubs| {
+    if let Err(e) = stub_guard.finish_and_check(|active_stubs| {
+        let mut ws_errors: Vec<String> = Vec::new();
         let tampered_ro: Vec<PathBuf> = crate::detect_tampered_protected_subpaths_excluding(
             workspace_root,
             &effective_ro_subpaths,
@@ -2396,11 +2473,11 @@ pub fn run_linux_sandbox_full(
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            return Err(FaradayError::fail_closed(format!(
+            ws_errors.push(format!(
                 "POST-RUN INTEGRITY FAILURE: sandboxed process modified read-only workspace path(s): {} (quarantined: {}; roll back with `faraday undo`)",
                 listed.join(", "),
                 quarantined.join(", ")
-            )));
+            ));
         }
         let tampered_secrets: Vec<PathBuf> = crate::detect_tampered_workspace_secret_files_for_policy(
             workspace_root,
@@ -2417,14 +2494,22 @@ pub fn run_linux_sandbox_full(
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect();
-            return Err(FaradayError::fail_closed(format!(
+            ws_errors.push(format!(
                 "POST-RUN INTEGRITY FAILURE: sandboxed process created or replaced workspace secret file(s): {} (quarantined: {}; roll back with `faraday undo`)",
                 listed.join(", "),
                 quarantined.join(", ")
-            )));
+            ));
+        }
+        if !ws_errors.is_empty() {
+            return Err(FaradayError::fail_closed(ws_errors.join(" | ")));
         }
         Ok(())
-    })?;
+    }) {
+        integrity_errors.push(e.to_string());
+    }
+    if !integrity_errors.is_empty() {
+        return Err(FaradayError::fail_closed(integrity_errors.join(" | ")));
+    }
 
     Ok(status.code().unwrap_or(EXIT_FAIL_CLOSED))
 }
@@ -2870,8 +2955,9 @@ fn handle_bridge_conn(
     ro_toolchains: &[PathBuf],
 ) -> io::Result<()> {
     let peer = client.peer_addr()?;
+    let local = client.local_addr()?;
     // Fail closed: NEVER sign an "unknown" PID 0 preamble when peer attribution fails!
-    let Some((exe_name, pid)) = identify_local_peer(&peer, workspace_root, ro_toolchains) else {
+    let Some((raw_exe_name, pid)) = identify_local_peer(&peer, &local, workspace_root, ro_toolchains) else {
         let body = r#"{"error":"faraday_bridge_blocked","status":403,"reason":"peer process attribution failed (fail-closed)"}"#;
         let resp = format!(
             "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2883,6 +2969,15 @@ fn handle_bridge_conn(
             io::ErrorKind::PermissionDenied,
             format!("unattributable peer {peer}"),
         ));
+    };
+    let exe_name: String = if raw_exe_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+        && !raw_exe_name.is_empty()
+    {
+        raw_exe_name
+    } else {
+        "untrusted:sanitized".to_string()
     };
 
     let msg = format!("v1|{exe_name}|{pid}");
@@ -2930,22 +3025,40 @@ fn handle_bridge_conn(
     Ok(())
 }
 
+fn format_proc_net_ipv4(addr: &SocketAddr) -> Option<String> {
+    let SocketAddr::V4(v4) = addr else {
+        return None;
+    };
+    let oct = v4.ip().octets();
+    let ip_le = u32::from_le_bytes(oct);
+    Some(format!("{ip_le:08X}:{:04X}", v4.port()))
+}
+
 /// Resolve the calling process binary basename and PID for a loopback TCP connection
-/// by matching `/proc/net/tcp` socket inode against `/proc/<pid>/fd/*` and `/proc/<pid>/exe`.
+/// by matching `/proc/net/tcp` exact ESTABLISHED 4-tuple socket inode against `/proc/<pid>/fd/*` and `/proc/<pid>/exe`.
 fn identify_local_peer(
     peer: &SocketAddr,
+    local: &SocketAddr,
     workspace_root: &Path,
     ro_toolchains: &[PathBuf],
 ) -> Option<(String, u32)> {
-    let port_hex = format!("{:04X}", peer.port());
-    let target_local = format!("0100007F:{port_hex}");
+    let target_local = format_proc_net_ipv4(peer)?;
+    let target_remote = format_proc_net_ipv4(local)?;
     let tcp_table = fs::read_to_string("/proc/net/tcp").ok()?;
     let mut inode: Option<String> = None;
     for line in tcp_table.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 10 && cols[1].eq_ignore_ascii_case(&target_local) {
+        if cols.len() >= 10
+            && cols[1].eq_ignore_ascii_case(&target_local)
+            && cols[2].eq_ignore_ascii_case(&target_remote)
+            && cols[3] == "01"
+            && cols[9] != "0"
+        {
+            if inode.is_some() {
+                // Ambiguous 4-tuple in /proc/net/tcp: fail closed.
+                return None;
+            }
             inode = Some(cols[9].to_string());
-            break;
         }
     }
     let inode = inode?;

@@ -950,12 +950,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let mut policy = Policy::default();
             policy.apply_preset(p);
             let yaml = policy.to_yaml_string()?;
-            if let Some(parent) = target.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(&target, yaml)?;
+            write_policy_yaml_atomic(&target, &yaml)?;
             println!(
                 "Created {} (preset: {}). Next: `faraday doctor` or `faraday run -- {}`",
                 target.display(),
@@ -2064,4 +2059,49 @@ fn run_doctor(faraday_home: &Path, json_out: bool) -> Result<i32> {
         println!("  faraday ui --port 48110        # localhost web GUI + live SSE telemetry");
     }
     Ok(if ready { 0 } else { 1 })
+}
+
+/// Atomically write a policy YAML file without ever following a symlink on either the
+/// destination path or the temporary staging file (`O_CREAT | O_EXCL` + `O_NOFOLLOW` on Unix).
+pub(crate) fn write_policy_yaml_atomic(target: &Path, yaml: &str) -> Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing to write policy through symlink '{}'",
+                target.display()
+            )));
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nonce: u64 = rand::random();
+    let tmp_name = format!(".faraday-policy-{}-{nonce:016x}.tmp", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(&tmp_path).map_err(|e| {
+        FaradayError::fail_closed(format!(
+            "failed to create exclusive temp policy file '{}': {e}",
+            tmp_path.display()
+        ))
+    })?;
+    f.write_all(yaml.as_bytes())
+        .and_then(|_| f.sync_all())
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?;
+    drop(f);
+    fs::rename(&tmp_path, target).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })?;
+    Ok(())
 }

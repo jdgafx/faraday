@@ -86,8 +86,13 @@ pub fn sanitize_inbound_text(input: &str) -> (String, InjectionReport) {
     let b64_re = B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/_\-]{20,}={0,2}").unwrap());
     for m in b64_re.find_iter(&pass2) {
         let token = m.as_str();
-        let decoded_runs = crate::dlp::extract_base64_decoded(token);
-        if decoded_runs.iter().any(|txt| looks_like_instruction(txt)) {
+        let (decoded_runs, budget_exceeded) = crate::dlp::extract_base64_decoded_checked(token);
+        if budget_exceeded {
+            report.encoded_payloads_decoded += 1;
+            report.triggers.push("base64_budget_exceeded".to_string());
+            report.tainted = true;
+            extra_findings.push(token.to_string());
+        } else if decoded_runs.iter().any(|txt| looks_like_instruction(txt)) {
             report.encoded_payloads_decoded += 1;
             report.triggers.push("base64_prompt_injection".to_string());
             report.tainted = true;

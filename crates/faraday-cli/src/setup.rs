@@ -569,12 +569,7 @@ pub fn run_setup(opts: SetupOptions, run_doctor_fn: fn(&Path, bool) -> Result<i3
     if should_write_policy {
         let policy = build_merged_policy(&selected_presets);
         let yaml = policy.to_yaml_string()?;
-        if let Some(parent) = target_policy.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        fs::write(&target_policy, yaml)?;
+        crate::write_policy_yaml_atomic(&target_policy, &yaml)?;
         policy_written = true;
         if !opts.json {
             println!(
@@ -969,5 +964,18 @@ mod tests {
             .iter()
             .any(|r| r.host == "api.anthropic.com"));
         assert!(fh.join("shims/claude").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_policy_yaml_atomic_refuses_symlink_target() {
+        let tmp = TempDir::new().unwrap();
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        let link = tmp.path().join("faraday.yaml");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = crate::write_policy_yaml_atomic(&link, "version: 1\n").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
     }
 }

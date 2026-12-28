@@ -45,6 +45,13 @@ fn validate_ipv4(ip: Ipv4Addr) -> Result<(), String> {
     if oct[0] == 100 && (oct[1] & 0b1100_0000) == 64 {
         return Err(format!("SSRF blocked: CGNAT IP {ip}"));
     }
+    // IETF protocol assignments 192.0.0.0/24 and TEST-NET-1/2/3 documentation ranges
+    if (oct[0] == 192 && oct[1] == 0 && (oct[2] == 0 || oct[2] == 2))
+        || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+        || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+    {
+        return Err(format!("SSRF blocked: IETF/documentation reserved IP {ip}"));
+    }
     // Benchmarking reserved range 198.18.0.0/15 (RFC 2544)
     if oct[0] == 198 && (oct[1] & 0xfe) == 18 {
         return Err(format!("SSRF blocked: benchmarking reserved IP {ip}"));
@@ -94,9 +101,19 @@ fn validate_ipv6(ip: Ipv6Addr) -> Result<(), String> {
     if seg[0] == 0x2001 && seg[1] == 0x0000 {
         return Err(format!("SSRF blocked: Teredo IPv6 {ip}"));
     }
+    // Documentation 2001:db8::/32 (RFC 3849) and discard-only 100::/64 (RFC 6666)
+    if (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+    {
+        return Err(format!("SSRF blocked: reserved IPv6 documentation/discard {ip}"));
+    }
     // Link-local fe80::/10
     if (seg[0] & 0xffc0) == 0xfe80 {
         return Err(format!("SSRF blocked: IPv6 link-local {ip}"));
+    }
+    // Deprecated site-local fec0::/10 (RFC 3879)
+    if (seg[0] & 0xffc0) == 0xfec0 {
+        return Err(format!("SSRF blocked: IPv6 site-local {ip}"));
     }
     // Unique-local fc00::/7
     if (seg[0] & 0xfe00) == 0xfc00 {
@@ -460,6 +477,12 @@ mod tests {
             assert!(
                 resolve_and_validate_with_options(ok_priv, 11434, None, true).is_ok(),
                 "expected allow_private=true to allow local endpoint {ok_priv}"
+            );
+        }
+        for reserved_default in ["fec0::1", "2001:db8::1", "100::1", "192.0.2.1", "198.51.100.5", "203.0.113.9"] {
+            assert!(
+                resolve_and_validate_with_options(reserved_default, 443, None, false).is_err(),
+                "expected default egress to block reserved IP {reserved_default}"
             );
         }
     }

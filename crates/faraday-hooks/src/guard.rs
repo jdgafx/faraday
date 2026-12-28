@@ -39,8 +39,8 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             ),
             (
                 "git_clean_fd",
-                "destructive git clean -fd/-xdf/-f -d blocked",
-                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+clean\b[^\n;&|]*(\s-[a-zA-Z]*f[a-zA-Z]*d|\s-[a-zA-Z]*d[a-zA-Z]*f|\s-f\s+-d|\s-d\s+-f)",
+                "destructive git clean -fd/-xdf/--force -d blocked",
+                r"(?i)\bgit(?:\s+(?:-[Cc]|--git-dir|--work-tree)\s+\S+|\s+--\S+)*\s+clean\b[^\n;&|]*(?:\s-[a-zA-Z]*f[a-zA-Z]*d|\s-[a-zA-Z]*d[a-zA-Z]*f|\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b[^\n;&|]*\s(?:-[a-zA-Z]*d[a-zA-Z]*|--dirs)\b|\s(?:-[a-zA-Z]*d[a-zA-Z]*|--dirs)\b[^\n;&|]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b)",
             ),
             (
                 "git_checkout_wipe",
@@ -109,12 +109,12 @@ fn pre_tool_rules() -> &'static Vec<GuardRule> {
             (
                 "inline_script_danger",
                 "inline interpreter script (-c/-e/--eval) performing file deletion, .git tampering, or network exfiltration blocked",
-                r#"(?is)\b(python3?|node|bun|deno|ruby|perl|php|pwsh|sh|bash|zsh)\s+(?:-[a-zA-Z0-9-]+\s+)*(?:-(?:[a-zA-Z]*[ce])|--eval(?:=|\s)|--print(?:=|\s)|--command(?:=|\s)|eval\s)(?:\s|['"]|\S).*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|rmtree|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)"#,
+                r#"(?is)\b(?:python(?:\d+(?:\.\d+)?)?|node(?:\d+)?|bun|deno|ruby(?:\d+(?:\.\d+)?)?|perl|php(?:\d+(?:\.\d+)?)?|pwsh|sh|bash|zsh)\s+(?:-[a-zA-Z0-9-]+\s+)*(?:-(?:[a-zA-Z]*[ce])|--eval(?:=|\s)|--print(?:=|\s)|--command(?:=|\s)|eval\s)(?:\s|['"]|\S).*?(shutil\.rmtree|\brmtree\b|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|\bsubprocess\b|os\.system|os\.popen|__import__\s*\(\s*['"](?:shutil|os|subprocess)['"]|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|fetch\s*\(|socket\.connect|curl\s+|wget\s+|rm\s+-[a-z]*r)"#,
             ),
             (
                 "heredoc_danger",
                 "heredoc performing file deletion, .git tampering, or network exfiltration blocked",
-                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
+                r#"(?is)<<-?\s*['"]?[A-Za-z0-9_]+['"]?.*?(shutil\.rmtree|\brmtree\b|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|\bsubprocess\b|os\.system|os\.popen|\.git/|fsmonitor|urllib|requests\.(get|post|put|patch|delete)|socket\.connect|curl\s+.*(-d|--data|-F)|rm\s+-[a-z]*r)"#,
             ),
         ];
         defs.iter()
@@ -161,6 +161,24 @@ fn normalize_shell_quotes(input: &str) -> String {
                                 if byte.is_ascii() {
                                     out.push(byte as char);
                                 }
+                            }
+                        }
+                    }
+                    Some(d @ '0'..='7') => {
+                        let mut oct = String::with_capacity(3);
+                        oct.push(d);
+                        for _ in 0..2 {
+                            if let Some(&nx) = chars.peek() {
+                                if ('0'..='7').contains(&nx) {
+                                    oct.push(chars.next().unwrap());
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(byte) = u8::from_str_radix(&oct, 8) {
+                            if byte.is_ascii() {
+                                out.push(byte as char);
                             }
                         }
                     }
@@ -287,7 +305,7 @@ fn piped_wipe_payload_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|\brmtree\b|\.git/|fsmonitor|\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-[a-zA-Z]*r\b|--recursive\b))"#,
+            r#"(?is)(shutil\.rmtree|os\.remove|os\.unlink|\.unlink\s*\(|fs\.rm(?:Sync)?|rmSync|unlinkSync|fs\.unlink|Deno\.remove(?:Sync)?|FileUtils\.rm_rf|\brmtree\b|\bsubprocess\b|os\.system|os\.popen|__import__\s*\(\s*['"](?:shutil|os|subprocess)['"]|\.git/|fsmonitor|\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-[a-zA-Z]*r\b|--recursive\b))"#,
         )
         .expect("valid piped wipe payload regex")
     })
@@ -404,9 +422,10 @@ fn is_interpreter_stage(stage: &str) -> bool {
         .next()
         .unwrap_or(raw)
         .to_ascii_lowercase();
+    let base = bin.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-');
     matches!(
-        bin.as_str(),
-        "python" | "python3" | "node" | "bun" | "deno" | "ruby" | "perl" | "php" | "pwsh" | "sh" | "bash" | "zsh"
+        base,
+        "python" | "node" | "bun" | "deno" | "ruby" | "perl" | "php" | "pwsh" | "sh" | "bash" | "zsh"
     )
 }
 
@@ -565,6 +584,8 @@ fn is_blanket_find_pattern(pat: &str) -> bool {
 
 fn is_unfiltered_find_delete(cmd: &str) -> bool {
     let normalized = cmd
+        .replace("\\(", " ")
+        .replace("\\)", " ")
         .replace("$(", ";")
         .replace(['(', ')', '`', ';', '|', '&', '\n'], ";");
     for seg in normalized.split(';') {
@@ -573,16 +594,30 @@ fn is_unfiltered_find_delete(cmd: &str) -> bool {
         {
             continue;
         }
-        // Require at least one non-blanket `-name` / `-iname` filter (rejects `find . -delete`,
-        // `find . -name '*' -delete`, `find . -regex '.*' -delete`).
+        // Fail closed on boolean OR (`-o`/`-or`), negation (`!`/`-not`), or comma (`,`)
+        // expressions in `find ... -delete` (prevents `find . -name '*.pyc' -delete -o -delete`,
+        // `find . \( -name src -o -name '*' \) -delete`, `find . ! -name '*.pyc' -delete`,
+        // and `find . -name '*.pyc' -delete , -type f -delete`).
+        if toks
+            .iter()
+            .any(|t| matches!(*t, "-o" | "-or" | "!" | "\\!" | "-not" | "," | "\\,"))
+        {
+            return true;
+        }
+        // Require at least one non-blanket `-name` / `-iname` filter BEFORE `-delete` AND reject
+        // any blanket pattern (find evaluates predicates left-to-right).
         let mut has_specific_filter = false;
         let mut i = 0;
         while i < toks.len() {
+            if toks[i] == "-delete" && !has_specific_filter {
+                return true;
+            }
             if matches!(toks[i], "-name" | "-iname") {
                 if let Some(pat) = toks.get(i + 1) {
-                    if !is_blanket_find_pattern(pat) {
-                        has_specific_filter = true;
+                    if is_blanket_find_pattern(pat) {
+                        return true;
                     }
+                    has_specific_filter = true;
                     i += 2;
                     continue;
                 }
@@ -813,5 +848,35 @@ mod tests {
         assert!(!dec.allow);
         assert_eq!(dec.redacted_output.as_deref(), Some("[REDACTED BY FARADAY]"));
         assert!(evaluate_post_tool("build succeeded").allow);
+    }
+
+    #[test]
+    fn blocks_round1_audit_bypasses() {
+        for cmd in [
+            "find . -name '*.pyc' -delete -o -delete",
+            r"find . \( -name src -o -name '*' \) -delete",
+            "find . ! -name '*.pyc' -delete",
+            "find . -not -name README.md -delete",
+            "find . -delete -name '*.pyc'",
+            "find . -name '*.pyc' -delete , -type f -delete",
+            "git clean --force -d",
+            "git clean -d --force",
+            "git clean --force --dirs",
+            "git clean -ff -dd",
+            "git clean -d -ff",
+            "python3.12 -c \"import shutil; shutil.rmtree('src')\"",
+            "echo \"import shutil; shutil.rmtree('src')\" | python3.12",
+            "python3 -c \"import subprocess; subprocess.run(['rm','-rf','src'])\"",
+            "python3 -c \"import subprocess as s; s.run(['rm','-rf','src'])\"",
+            "python3 -c \"from subprocess import run; run(['rm','-rf','src'])\"",
+            "echo \"import subprocess as s; s.run(['rm','-rf','src'])\" | python3",
+            "python3 -c \"__import__('shutil').rmtree('src')\"",
+            "$'\\162m' -rf ./src",
+        ] {
+            let dec = evaluate_pre_tool(cmd);
+            assert!(!dec.allow, "expected command to be blocked: {cmd}");
+        }
+        // Specific non-OR find -delete remains allowed
+        assert!(evaluate_pre_tool("find . -name '*.pyc' -delete").allow);
     }
 }

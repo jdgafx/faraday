@@ -28,18 +28,19 @@ pub struct BackendProbe {
 /// Parse a `sbx version` string (e.g. `sbx version v0.55.0`, `0.54.2-beta`, `v0.55.1`)
 /// and hard-refuse `< 0.55.0` with fail-closed error (exit 103).
 pub fn check_sbx_version(version_output: &str) -> Result<(u64, u64, u64)> {
-    let parsed = parse_semver(version_output).ok_or_else(|| {
+    let (parsed, is_prerelease) = parse_semver(version_output).ok_or_else(|| {
         FaradayError::fail_closed(format!(
             "unable to parse Docker sbx version from '{version_output}'; refusing to run fail-open"
         ))
     })?;
 
-    if parsed < MIN_SAFE_SBX_VERSION {
+    if parsed < MIN_SAFE_SBX_VERSION || (parsed == MIN_SAFE_SBX_VERSION && is_prerelease) {
         return Err(FaradayError::fail_closed(format!(
-            "REFUSED Docker sbx v{}.{}.{} (< v{}.{}.{}): vulnerable to CVE-2026-103916 (symlink host-read escape) and CVE-2026-136998 (third-party kit API-key exfiltration). Upgrade sbx to >= v0.55.0.",
+            "REFUSED Docker sbx v{}.{}.{}{} (< stable v{}.{}.{}): vulnerable to CVE-2026-103916 (symlink host-read escape) and CVE-2026-136998 (third-party kit API-key exfiltration). Upgrade sbx to >= v0.55.0.",
             parsed.0,
             parsed.1,
             parsed.2,
+            if is_prerelease { "-prerelease" } else { "" },
             MIN_SAFE_SBX_VERSION.0,
             MIN_SAFE_SBX_VERSION.1,
             MIN_SAFE_SBX_VERSION.2
@@ -49,10 +50,13 @@ pub fn check_sbx_version(version_output: &str) -> Result<(u64, u64, u64)> {
     Ok(parsed)
 }
 
-fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+fn parse_semver(raw: &str) -> Option<((u64, u64, u64), bool)> {
     for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ':' || c == '(' || c == ')') {
         let trimmed = token.trim_start_matches('v').trim_start_matches('V');
-        let core = trimmed.split(['-', '+']).next().unwrap_or("");
+        let without_build = trimmed.split('+').next().unwrap_or("");
+        let mut dash_split = without_build.splitn(2, '-');
+        let core = dash_split.next().unwrap_or("");
+        let has_prerelease = dash_split.next().is_some_and(|p| !p.is_empty());
         let parts: Vec<&str> = core.split('.').collect();
         if parts.len() == 3 {
             if let (Ok(maj), Ok(min), Ok(pat)) = (
@@ -60,7 +64,7 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
                 parts[1].parse::<u64>(),
                 parts[2].parse::<u64>(),
             ) {
-                return Some((maj, min, pat));
+                return Some(((maj, min, pat), has_prerelease));
             }
         }
     }
@@ -264,5 +268,8 @@ mod tests {
             vec!["secret", "set", "--sandbox", "dev-sbx", "GITHUB_TOKEN"]
         );
         assert_eq!(agy_container_override_json()["enableTerminalSandbox"], false);
+        assert!(check_sbx_version("sbx version v0.55.0-beta").is_err());
+        assert!(check_sbx_version("sbx version v0.55.0-rc1").is_err());
+        assert!(check_sbx_version("sbx version v0.55.1-beta").is_ok());
     }
 }

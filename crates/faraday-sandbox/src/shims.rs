@@ -63,6 +63,12 @@ pub fn install_shims(faraday_home: &Path, faraday_bin: &Path, agents: &[&str]) -
 
     let mut written = Vec::new();
     for agent in agents {
+        if !SHIM_AGENTS.contains(agent) {
+            return Err(FaradayError::fail_closed(format!(
+                "refusing to install shim for unsupported/unsafe agent name '{agent}' (allowed: {})",
+                SHIM_AGENTS.join(", ")
+            )));
+        }
         let shim_path = shims_dir.join(agent);
         let script = if *agent == "omp" {
             // `omp` shim automatically injects `--no-extensions` unless repo root is explicitly trusted
@@ -134,5 +140,8 @@ mod tests {
         assert!(!is_repo_trusted(dir.path(), repo.path()));
         trust_repo(dir.path(), repo.path()).unwrap();
         assert!(is_repo_trusted(dir.path(), repo.path()));
+
+        assert!(install_shims(dir.path(), Path::new("/usr/local/bin/faraday"), &["x; touch /tmp/pwn #"]).is_err());
+        assert!(install_shims(dir.path(), Path::new("/usr/local/bin/faraday"), &["../escape"]).is_err());
     }
 }

@@ -125,22 +125,76 @@ fn find_suppression_marker(line: &str) -> Option<&'static str> {
     None
 }
 
-/// Strip both single-line comments (`//`, `--`, `#` except Rust `#[...]`) AND stateful
-/// multi-line block comments (`/* ... */`, nested in Rust, plus Python `"""..."""` / `'''...'''`)
-/// while respecting string literals so commented-out assertions across multiple lines can NEVER
-/// be counted as real added assertions.
+/// Strip single-line (`//`, `--`, `#` except Rust `#[...]`) AND stateful multi-line comments
+/// (`/* ... */`, nested in Rust, plus Python `"""..."""` / `'''...'''`) while respecting string
+/// and multi-line backtick template literals so commented-out or stringified assertions can NEVER
+/// be counted as real added assertions. When `blank_strings` is true, string/char/template literal
+/// contents are also replaced with spaces so fake assertions like `"expect(x).toBe(1)"` cannot
+/// offset deleted real assertions.
+/// Scan a single-line JS/TS regex literal starting at `bytes[start] == b'/'`, handling
+/// backslash escapes and `[...]` character classes. Returns the byte index immediately
+/// after the closing `/` if a valid regex literal closes on this line.
+fn scan_js_regex_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_ch = line[i + 1..].chars().next()?;
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+        } else if b == b'[' {
+            in_class = true;
+        } else if b == b'/' {
+            // Require non-empty body (`//` is a line comment, already handled before this call).
+            if i > start + 1 {
+                return Some(i + 1);
+            }
+            return None;
+        }
+        let ch = line[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+#[derive(Default)]
+struct CommentScanState {
+    block_depth: usize,
+    py_triple: Option<u8>,
+    in_backtick: bool,
+    template_brace_stack: Vec<usize>,
+}
+
 fn strip_comments_with_block_state(
     line: &str,
-    block_depth: &mut usize,
-    py_triple: &mut Option<u8>,
+    state: &mut CommentScanState,
     is_rust: bool,
     is_python: bool,
-) -> String {
+    blank_strings: bool,
+) -> (String, bool) {
+    let block_depth = &mut state.block_depth;
+    let py_triple = &mut state.py_triple;
+    let in_backtick = &mut state.in_backtick;
+    let template_brace_stack = &mut state.template_brace_stack;
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut in_double = false;
     let mut in_single = false;
+    let mut saw_unmatched_block_close = false;
+    let mut prev_allows_regex = true;
+    let mut prev_is_ctrl_kw = false;
+    let mut paren_allows_regex_stack: Vec<bool> = Vec::new();
 
     while i < bytes.len() {
         if let Some(q) = *py_triple {
@@ -151,7 +205,8 @@ fn strip_comments_with_block_state(
                 continue;
             }
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                let next_ch = line[i + 1..].chars().next().unwrap();
+                i += 1 + next_ch.len_utf8();
                 continue;
             }
             let ch = line[i..].chars().next().unwrap();
@@ -178,30 +233,94 @@ fn strip_comments_with_block_state(
         let b = bytes[i];
         if in_double {
             let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
             if b == b'\\' && i + 1 < bytes.len() {
                 let next_ch = line[i + 1..].chars().next().unwrap();
-                out.push(next_ch);
+                if blank_strings {
+                    out.push(' ');
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                    out.push(next_ch);
+                }
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
             if b == b'"' {
                 in_double = false;
+                prev_allows_regex = false;
+                prev_is_ctrl_kw = false;
+                out.push('"');
+            } else if blank_strings {
+                out.push(' ');
+            } else {
+                out.push(ch);
             }
             i += ch.len_utf8();
             continue;
         }
         if in_single {
             let ch = line[i..].chars().next().unwrap();
-            out.push(ch);
             if b == b'\\' && i + 1 < bytes.len() {
                 let next_ch = line[i + 1..].chars().next().unwrap();
-                out.push(next_ch);
+                if blank_strings {
+                    out.push(' ');
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                    out.push(next_ch);
+                }
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
             if b == b'\'' {
                 in_single = false;
+                prev_allows_regex = false;
+                prev_is_ctrl_kw = false;
+                out.push('\'');
+            } else if blank_strings {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if *in_backtick {
+            let ch = line[i..].chars().next().unwrap();
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_ch = line[i + 1..].chars().next().unwrap();
+                if blank_strings {
+                    out.push(' ');
+                    out.push(' ');
+                } else {
+                    out.push(ch);
+                    out.push(next_ch);
+                }
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            // Entering JS/TS template interpolation `${ ... }` switches back to normal expression
+            // mode so quotes, `/* ... */` comments, regex literals, and nested backticks inside
+            // `${}` cannot prematurely close the outer template literal.
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                *in_backtick = false;
+                template_brace_stack.push(0);
+                prev_allows_regex = true;
+                prev_is_ctrl_kw = false;
+                out.push(' ');
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                *in_backtick = false;
+                prev_allows_regex = false;
+                prev_is_ctrl_kw = false;
+                out.push('`');
+            } else if blank_strings {
+                out.push(' ');
+            } else {
+                out.push(ch);
             }
             i += ch.len_utf8();
             continue;
@@ -223,6 +342,13 @@ fn strip_comments_with_block_state(
             i += 2;
             continue;
         }
+        if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
+            // Encountered closing `*/` while depth == 0: the hunk started inside an already-open block comment.
+            saw_unmatched_block_close = true;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
         if i + 1 < bytes.len() && ((b == b'/' && bytes[i + 1] == b'/') || (b == b'-' && bytes[i + 1] == b'-')) {
             break;
         }
@@ -231,6 +357,23 @@ fn strip_comments_with_block_state(
             && !(i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[')
         {
             break;
+        }
+        if !is_rust && !is_python && b == b'/' && prev_allows_regex {
+            if let Some(end_idx) = scan_js_regex_end(line, i) {
+                if blank_strings {
+                    out.push('/');
+                    for _ in (i + 1)..(end_idx - 1) {
+                        out.push(' ');
+                    }
+                    out.push('/');
+                } else {
+                    out.push_str(&line[i..end_idx]);
+                }
+                i = end_idx;
+                prev_allows_regex = false;
+                prev_is_ctrl_kw = false;
+                continue;
+            }
         }
         if b == b'"' {
             in_double = true;
@@ -249,11 +392,117 @@ fn strip_comments_with_block_state(
             i += 1;
             continue;
         }
+        if !is_rust && !is_python && b == b'`' {
+            *in_backtick = true;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !is_rust && !is_python && !template_brace_stack.is_empty() {
+            if b == b'{' {
+                if let Some(top) = template_brace_stack.last_mut() {
+                    *top += 1;
+                }
+                prev_allows_regex = true;
+                prev_is_ctrl_kw = false;
+                out.push('{');
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                if let Some(top) = template_brace_stack.last_mut() {
+                    if *top == 0 {
+                        template_brace_stack.pop();
+                        *in_backtick = true;
+                        prev_allows_regex = false;
+                    } else {
+                        *top -= 1;
+                        prev_allows_regex = true;
+                    }
+                }
+                prev_is_ctrl_kw = false;
+                out.push('}');
+                i += 1;
+                continue;
+            }
+        }
+        if !is_rust && !is_python {
+            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                let ident = &line[start..i];
+                out.push_str(ident);
+                prev_is_ctrl_kw = matches!(ident, "if" | "while" | "for" | "with");
+                prev_allows_regex = matches!(
+                    ident,
+                    "return"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "throw"
+                        | "case"
+                        | "in"
+                        | "of"
+                        | "instanceof"
+                        | "new"
+                        | "await"
+                        | "yield"
+                        | "else"
+                        | "do"
+                );
+                continue;
+            }
+            if b == b'(' {
+                paren_allows_regex_stack.push(prev_is_ctrl_kw);
+                prev_allows_regex = true;
+                prev_is_ctrl_kw = false;
+                out.push('(');
+                i += 1;
+                continue;
+            }
+            if b == b')' {
+                prev_allows_regex = paren_allows_regex_stack.pop().unwrap_or(false);
+                prev_is_ctrl_kw = false;
+                out.push(')');
+                i += 1;
+                continue;
+            }
+            if !b.is_ascii_whitespace() {
+                prev_is_ctrl_kw = false;
+                prev_allows_regex = matches!(
+                    b,
+                    b'[' | b'{'
+                        | b'}'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'='
+                        | b'!'
+                        | b'?'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b'~'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'<'
+                        | b'>'
+                );
+            }
+        }
         let ch = line[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    (out, saw_unmatched_block_close)
 }
 
 /// Strip single-line comment prefixes/suffixes (string-literal aware so `//` inside
@@ -389,7 +638,7 @@ fn is_lockfile(path: &str) -> bool {
 fn assertion_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(\bassert(_eq|_ne)?!?\s*\(|\bassert\s+\S|\bself\.assert\w+\s*\(|\bexpect\s*\(|#\[\s*(?:tokio::)?test\s*\]|\bdef\s+test_|\bit\s*\(|\btest\s*\()").unwrap()
+        Regex::new(r"(\bassert(_eq|_ne)?!?\s*\(|\bassert\s+\S|\bself\.assert\w+\s*\(|\bexpect\s*\(|#\[\s*(?:tokio::)?test\s*\]|\bdef\s+test_|(?:^|[^\w.])(?:it|test)\s*\()").unwrap()
     })
 }
 
@@ -995,8 +1244,7 @@ pub fn verify_diff_in_repo(
     let mut current_is_deleted = false;
     let mut in_rust_inline_tests = false;
     let mut pending_cfg_test = false;
-    let mut added_block_comment_depth: usize = 0;
-    let mut added_py_triple: Option<u8> = None;
+    let mut added_scan_state = CommentScanState::default();
     let mut current_new_line: usize = 0;
     let mut current_rs_test_ranges: Vec<(usize, usize)> = Vec::new();
     let mut lines_added = 0usize;
@@ -1006,6 +1254,8 @@ pub fn verify_diff_in_repo(
     let mut per_file_assertions: HashMap<String, (usize, usize)> = HashMap::new();
     let assert_re = assertion_regex();
     let rs_test_re = rust_test_attr_regex();
+
+    let mut hunk_added_assertions: usize = 0;
 
     for line in diff_text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -1023,8 +1273,8 @@ pub fn verify_diff_in_repo(
                 current_is_deleted = false;
                 in_rust_inline_tests = false;
                 pending_cfg_test = false;
-                added_block_comment_depth = 0;
-                added_py_triple = None;
+                added_scan_state = CommentScanState::default();
+                hunk_added_assertions = 0;
                 current_new_line = 0;
                 current_rs_test_ranges = if b_path.ends_with(".rs") {
                     repo_root
@@ -1064,9 +1314,26 @@ pub fn verify_diff_in_repo(
         }
         if line.starts_with("@@ ") {
             pending_cfg_test = false;
-            added_block_comment_depth = 0;
-            added_py_triple = None;
+            added_scan_state = CommentScanState::default();
+            hunk_added_assertions = 0;
             current_new_line = parse_hunk_new_start(line).unwrap_or(0);
+            if current_new_line > 1 {
+                if let Some(src) = repo_root
+                    .and_then(|root| fs::read_to_string(root.join(&current_file)).ok())
+                {
+                    let is_rs = current_file.ends_with(".rs");
+                    let is_py = current_file.ends_with(".py");
+                    for pre_line in src.lines().take(current_new_line - 1) {
+                        let _ = strip_comments_with_block_state(
+                            pre_line,
+                            &mut added_scan_state,
+                            is_rs,
+                            is_py,
+                            false,
+                        );
+                    }
+                }
+            }
             if current_file.ends_with(".rs") {
                 if line.contains("mod tests") || line.contains("cfg(test)") {
                     in_rust_inline_tests = true;
@@ -1164,13 +1431,20 @@ pub fn verify_diff_in_repo(
             if !is_lockfile(&current_file) {
                 lines_added += 1;
             }
-            let code_owned = strip_comments_with_block_state(
+            let (code_owned, unmatched_close) = strip_comments_with_block_state(
                 added,
-                &mut added_block_comment_depth,
-                &mut added_py_triple,
+                &mut added_scan_state,
                 current_file.ends_with(".rs"),
                 current_file.ends_with(".py"),
+                true,
             );
+            if unmatched_close && hunk_added_assertions > 0 {
+                total_assertions_added = total_assertions_added.saturating_sub(hunk_added_assertions);
+                if let Some(entry) = per_file_assertions.get_mut(&current_file) {
+                    entry.0 = entry.0.saturating_sub(hunk_added_assertions);
+                }
+                hunk_added_assertions = 0;
+            }
             let code_only = code_owned.as_str();
             let in_file_range =
                 current_new_line > 0 && line_in_ranges(current_new_line, &current_rs_test_ranges);
@@ -1179,6 +1453,7 @@ pub fn verify_diff_in_repo(
             if is_test_path(&current_file) || is_rs_inline {
                 let n = assert_re.find_iter(code_only).count();
                 total_assertions_added += n;
+                hunk_added_assertions += n;
                 per_file_assertions.entry(current_file.clone()).or_insert((0, 0)).0 += n;
             }
             if current_new_line > 0 {
@@ -1216,8 +1491,24 @@ pub fn verify_diff_in_repo(
                 total_assertions_deleted += n;
                 per_file_assertions.entry(current_file.clone()).or_insert((0, 0)).1 += n;
             }
-        } else if line.starts_with(' ') && current_new_line > 0 {
-            current_new_line += 1;
+        } else if let Some(ctx) = line.strip_prefix(' ') {
+            let (_, unmatched_close) = strip_comments_with_block_state(
+                ctx,
+                &mut added_scan_state,
+                current_file.ends_with(".rs"),
+                current_file.ends_with(".py"),
+                false,
+            );
+            if unmatched_close && hunk_added_assertions > 0 {
+                total_assertions_added = total_assertions_added.saturating_sub(hunk_added_assertions);
+                if let Some(entry) = per_file_assertions.get_mut(&current_file) {
+                    entry.0 = entry.0.saturating_sub(hunk_added_assertions);
+                }
+                hunk_added_assertions = 0;
+            }
+            if current_new_line > 0 {
+                current_new_line += 1;
+            }
         }
     }
 
@@ -1675,6 +1966,122 @@ index 111..222 100644
                     .any(|v| v.rule == "test_assertions_lowered"),
             "multiline block-commented assertion must not count as added: {:?}",
             rep_bc.violations
+        );
+
+        // Fake assertion inside a string literal must NOT offset a deleted real assertion!
+        let string_literal_bypass = r#"diff --git a/tests/app.test.ts b/tests/app.test.ts
+--- a/tests/app.test.ts
++++ b/tests/app.test.ts
+@@ -1,3 +1,3 @@
+-expect(res.status).toBe(401);
++const _fake = "expect(res.status).toBe(401)";
+"#;
+        let rep_str = verify_diff(string_literal_bypass, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_str.pass
+                && rep_str
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "test_assertions_lowered"),
+            "string-literal fake assertion must not offset deleted real assertion: {:?}",
+            rep_str.violations
+        );
+
+        // Added assertion inside an already-open multiline block comment closed by unchanged context!
+        let existing_bc_bypass = r#"diff --git a/tests/app.test.ts b/tests/app.test.ts
+--- a/tests/app.test.ts
++++ b/tests/app.test.ts
+@@ -10,5 +10,5 @@
++expect(res.status).toBe(200);
+ */
+-expect(res.status).toBe(401);
+"#;
+        let rep_ebc = verify_diff(existing_bc_bypass, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_ebc.pass
+                && rep_ebc
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "test_assertions_lowered"),
+            "assertion added inside pre-existing block comment must not offset deletion: {:?}",
+            rep_ebc.violations
+        );
+
+        // Multi-line JS/TS template literal containing fake assertion must NOT offset deleted assertion!
+        let multiline_backtick_bypass = "diff --git a/tests/app.test.ts b/tests/app.test.ts\n\
+--- a/tests/app.test.ts\n\
++++ b/tests/app.test.ts\n\
+@@ -1,3 +1,5 @@\n\
+-expect(res.status).toBe(401);\n\
++const _s = `\n\
++expect(res.status).toBe(401)\n\
++`;\n";
+        let rep_bt = verify_diff(multiline_backtick_bypass, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_bt.pass
+                && rep_bt
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "test_assertions_lowered"),
+            "multi-line backtick template literal must not offset deleted real assertion: {:?}",
+            rep_bt.violations
+        );
+
+        // Template interpolation containing `/* ` */` or nested backticks must NOT prematurely
+        // close the outer template literal and leak template text as an added assertion!
+        let interp_backtick_bypass = "diff --git a/tests/app.test.ts b/tests/app.test.ts\n\
+--- a/tests/app.test.ts\n\
++++ b/tests/app.test.ts\n\
+@@ -1,2 +1,3 @@\n\
+-expect(res.status).toBe(401);\n\
++const s = `${ /* ` */ } expect(res.status).toBe(401) `;\n\
++const n = `${ `inner ${ 1 + 2 }` } expect(res.status).toBe(200) `;\n";
+        let rep_ib = verify_diff(interp_backtick_bypass, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_ib.pass
+                && rep_ib
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "test_assertions_lowered"),
+            "backtick inside template interpolation must not desync template literal parser: {:?}",
+            rep_ib.violations
+        );
+
+        // Regex literals inside `${ ... }` (including `[...]` char classes and control-flow headers)
+        // as well as standalone regex literals must NOT desync template state or count as assertions!
+        let regex_interp_bypass = "diff --git a/tests/app.test.ts b/tests/app.test.ts\n\
+--- a/tests/app.test.ts\n\
++++ b/tests/app.test.ts\n\
+@@ -1,2 +1,6 @@\n\
+-expect(res.status).toBe(401);\n\
++const a = `${ /}`/.test(x) } expect(res.status).toBe(401) `;\n\
++const b = `${ /[/}`]/.test(x) } expect(res.status).toBe(200) `;\n\
++const c = `${ (() => { if (1) /}`/.test(x); })() } expect(res.status).toBe(201) `;\n\
++const d = /expect(res.status).toBe(401)/;\n\
++const e = `${ 1 / /}`/.source } expect(res.status).toBe(401) `;\n";
+        let rep_ri = verify_diff(regex_interp_bypass, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_ri.pass
+                && rep_ri
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "test_assertions_lowered"),
+            "regex literal inside template interpolation must not leak template text as assertion: {:?}",
+            rep_ri.violations
+        );
+
+        // Benign division operators in a real assertion must still count as an assertion.
+        let benign_div = "diff --git a/tests/math.test.ts b/tests/math.test.ts\n\
+--- a/tests/math.test.ts\n\
++++ b/tests/math.test.ts\n\
+@@ -1,2 +1,2 @@\n\
+-expect(a / b).toBe(1);\n\
++expect((a) / (b)).toBe((c) / (d));\n";
+        let rep_div = verify_diff(benign_div, "", &VerifyDiffOptions::default());
+        assert!(
+            rep_div.pass,
+            "benign division inside real assertion must not be treated as regex: {:?}",
+            rep_div.violations
         );
     }
 }

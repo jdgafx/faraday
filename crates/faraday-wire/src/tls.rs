@@ -115,6 +115,11 @@ pub fn init_local_ca(faraday_home: &Path) -> Result<LocalCaPaths> {
     if let Some(parent) = paths.cert_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| FaradayError::fail_closed(format!("failed to create CA dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let params = build_ca_params()?;
@@ -126,14 +131,35 @@ pub fn init_local_ca(faraday_home: &Path) -> Result<LocalCaPaths> {
 
     fs::write(&paths.cert_path, cert.pem())
         .map_err(|e| FaradayError::fail_closed(format!("failed to write ca.pem: {e}")))?;
-    fs::write(&paths.key_path, key_pair.serialize_pem())
-        .map_err(|e| FaradayError::fail_closed(format!("failed to write ca-key.pem: {e}")))?;
+    let key_pem = key_pair.serialize_pem();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.key_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            FaradayError::fail_closed(format!("failed to chmod 0600 ca-key.pem: {e}"))
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp_key = paths.key_path.with_extension(format!("pem.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_key);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_key)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to create 0600 temp ca-key: {e}")))?;
+        f.write_all(key_pem.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_key);
+                FaradayError::fail_closed(format!("failed to write ca-key.pem: {e}"))
+            })?;
+        drop(f);
+        fs::rename(&tmp_key, &paths.key_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_key);
+            FaradayError::fail_closed(format!("failed to persist ca-key.pem: {e}"))
         })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&paths.key_path, key_pem)
+            .map_err(|e| FaradayError::fail_closed(format!("failed to write ca-key.pem: {e}")))?;
     }
     Ok(paths)
 }

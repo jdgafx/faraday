@@ -267,7 +267,6 @@ pub(crate) fn extract_base64_decoded(input: &str) -> Vec<String> {
 pub(crate) fn extract_base64_decoded_checked(input: &str) -> (Vec<String>, bool) {
     const CHUNK_B64_BYTES: usize = 64 * 1024;
     const CHUNK_OVERLAP_BYTES: usize = 512;
-    const MEDIA_WINDOW_BYTES: usize = 8 * 1024;
     const MAX_TOTAL_DECODED_BYTES: usize = 2 * 1024 * 1024;
 
     static B64_RE: OnceLock<Regex> = OnceLock::new();
@@ -318,32 +317,48 @@ pub(crate) fn extract_base64_decoded_checked(input: &str) -> (Vec<String>, bool)
 
     for m in re.find_iter(input) {
         let token = m.as_str();
-        // Cap Base64 decode window ONLY on large verified binary media blobs (e.g. multi-MB PNG/JPEG
-        // screenshots in multimodal LLM requests) to prevent CPU/RAM DoS while inspecting header & tail.
-        if token.len() > CHUNK_B64_BYTES && is_genuine_binary_media(token) {
-            let head_end = MEDIA_WINDOW_BYTES.min(token.len()) & !3;
-            let tail_start = token.len().saturating_sub(MEDIA_WINDOW_BYTES);
-            let tail_aligned = (tail_start + 3) & !3;
-            for slice in [
-                &token[..head_end],
-                if tail_aligned < token.len() {
-                    &token[tail_aligned..]
-                } else {
-                    ""
-                },
-            ] {
-                if slice.len() >= 16 {
-                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(slice) {
-                        push_printable_ascii_runs(&decoded, &mut seen, &mut out);
-                    }
-                }
-            }
-            continue;
-        }
-
         if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
             budget_exceeded = true;
             break;
+        }
+
+        // For large verified binary media blobs (e.g. PNG/JPEG screenshots), still scan EVERY
+        // chunk using fast single-pass STANDARD decoding up to MAX_TOTAL_DECODED_BYTES (failing
+        // closed if budget is exceeded) so secrets hidden in middle PNG tEXt/EXIF chunks cannot evade DLP.
+        if token.len() > CHUNK_B64_BYTES && is_genuine_binary_media(token) {
+            let step = (CHUNK_B64_BYTES - CHUNK_OVERLAP_BYTES) & !3;
+            let mut pos = 0usize;
+            while pos < token.len() {
+                if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
+                    budget_exceeded = true;
+                    break;
+                }
+                let end = (pos + CHUNK_B64_BYTES).min(token.len());
+                let slice_end = if end == token.len() { end } else { end & !3 };
+                let slice = &token[pos..slice_end];
+                if slice.len() >= 16 {
+                    let unpadded = slice.trim_end_matches('=');
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(slice)
+                        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(unpadded));
+                    if let Ok(bytes) = decoded {
+                        total_decoded_bytes = total_decoded_bytes.saturating_add(bytes.len());
+                        push_printable_ascii_runs(&bytes, &mut seen, &mut out);
+                        if total_decoded_bytes >= MAX_TOTAL_DECODED_BYTES {
+                            budget_exceeded = true;
+                            break;
+                        }
+                    }
+                }
+                if end == token.len() {
+                    break;
+                }
+                pos += step;
+            }
+            if budget_exceeded {
+                break;
+            }
+            continue;
         }
 
         // For non-media tokens larger than CHUNK_B64_BYTES, scan EVERY chunk with 4-byte-aligned
@@ -440,8 +455,8 @@ fn extract_hex_decoded(input: &str) -> Vec<String> {
     out
 }
 
-/// Remove common split-chunk obfuscators (`"`, `'`, `+`, `.`, `-`, `_` only between short chunks,
-/// whitespace, zero-width chars) so `"AKIA" + "IOSFODNN7" + "EXAMPLE"` reconstructs cleanly.
+/// Remove common split-chunk obfuscators (`"`, `'`, `+`, whitespace, zero-width chars)
+/// so `"AKIA" + "IOSFODNN7" + "EXAMPLE"` and `"sk-ant-" + "api03-..."` reconstruct cleanly.
 fn dechunk_reassemble(input: &str) -> String {
     input
         .chars()
@@ -460,6 +475,37 @@ fn dechunk_reassemble(input: &str) -> String {
                     | '\n'
                     | '\r'
             )
+        })
+        .collect()
+}
+
+/// Aggressive separator-stripped reassembly that also collapses `.`, `-`, `_` between chunks
+/// so `AKIA-IOSFODNN7-EXAMPLE`, `AKIA.IOSFODNN7.EXAMPLE`, and `AKIA_IOSFODNN7_EXAMPLE` are caught.
+fn dechunk_reassemble_separators(input: &str, strip_hyphen_underscore: bool) -> String {
+    input
+        .chars()
+        .filter(|c| {
+            if matches!(
+                *c,
+                '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{FEFF}'
+                    | '"'
+                    | '\''
+                    | '+'
+                    | '.'
+                    | ' '
+                    | '\t'
+                    | '\n'
+                    | '\r'
+            ) {
+                return false;
+            }
+            if strip_hyphen_underscore && matches!(*c, '-' | '_') {
+                return false;
+            }
+            true
         })
         .collect()
 }
@@ -518,6 +564,10 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
         if b64_dechunk != b64 {
             scan_single_pass(&b64_dechunk, "base64+dechunk", &mut matches);
         }
+        let b64_sep = dechunk_reassemble_separators(&b64, true);
+        if b64_sep != b64 && b64_sep != b64_dechunk {
+            scan_single_pass(&b64_sep, "base64+dechunk-sep", &mut matches);
+        }
     }
     if b64_budget_exceeded && matches.is_empty() {
         matches.push(DlpMatch {
@@ -548,6 +598,15 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
                 sample_redacted: "[base64-budget-exceeded]".to_string(),
             });
         }
+    }
+
+    let dechunked_dot = dechunk_reassemble_separators(&url_dec, false);
+    if dechunked_dot != url_dec && dechunked_dot != dechunked {
+        scan_single_pass(&dechunked_dot, "split-chunk-dot", &mut matches);
+    }
+    let dechunked_sep = dechunk_reassemble_separators(&url_dec, true);
+    if dechunked_sep != url_dec && dechunked_sep != dechunked && dechunked_sep != dechunked_dot {
+        scan_single_pass(&dechunked_sep, "split-chunk-sep", &mut matches);
     }
 
     // Deduplicate by rule_id while preserving first detection pass.
@@ -746,5 +805,32 @@ mod tests {
             "redacted JSON must remain valid JSON, got: {redacted_json}"
         );
         let _ = nested_json;
+
+        // Separator-split secrets (hyphen, dot, underscore) must be caught!
+        for sep_secret in [
+            "AKIA-IOSFODNN7-EXAMPLE",
+            "AKIA.IOSFODNN7.EXAMPLE",
+            "AKIA_IOSFODNN7_EXAMPLE",
+        ] {
+            let rep_sep = scan_outbound_payload(sep_secret);
+            assert!(
+                rep_sep.blocked,
+                "expected separator-split secret '{sep_secret}' to be blocked"
+            );
+        }
+
+        // >64 KiB PNG-prefixed Base64 payload with an AWS key hidden in the middle must be caught!
+        use base64::Engine;
+        let mut png_blob: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png_blob.extend(std::iter::repeat_n(0x00u8, 40 * 1024));
+        png_blob.extend_from_slice(b"tEXtsecret=AKIAIOSFODNN7EXAMPLE");
+        png_blob.extend(std::iter::repeat_n(0x01u8, 40 * 1024));
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_blob);
+        assert!(png_b64.len() > 64 * 1024);
+        let png_rep = scan_outbound_payload(&png_b64);
+        assert!(
+            png_rep.blocked,
+            "expected middle-embedded secret inside >64 KiB PNG Base64 to be caught"
+        );
     }
 }

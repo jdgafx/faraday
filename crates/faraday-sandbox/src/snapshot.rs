@@ -350,7 +350,7 @@ mod unix_dirfd {
                 dst_dir_fd,
                 c_name.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o644,
+                0o600,
             )
         };
         if out_raw < 0 {
@@ -778,11 +778,62 @@ pub fn load_snapshot_for_workspace(
             validate_snapshot_id(&raw_id)?
         }
     };
-    let meta_path = snapshots_root(faraday_home).join(&snap_id).join("meta.json");
+    let expected_snap_dir = snapshots_root(faraday_home).join(&snap_id);
+    let meta_path = expected_snap_dir.join("meta.json");
     let raw = fs::read_to_string(&meta_path)
         .map_err(|e| FaradayError::fail_closed(format!("failed to read snapshot meta: {e}")))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| FaradayError::fail_closed(format!("invalid snapshot meta: {e}")))
+    let meta: SnapshotMeta = serde_json::from_str(&raw)
+        .map_err(|e| FaradayError::fail_closed(format!("invalid snapshot meta: {e}")))?;
+    if meta.id != snap_id {
+        return Err(FaradayError::fail_closed(format!(
+            "snapshot meta id '{}' does not match requested id '{snap_id}'",
+            meta.id
+        )));
+    }
+    let expected_canon = expected_snap_dir.canonicalize().map_err(|e| {
+        FaradayError::fail_closed(format!("failed to canonicalize snapshot dir: {e}"))
+    })?;
+    let meta_dir_canon = Path::new(&meta.snapshot_dir).canonicalize().map_err(|e| {
+        FaradayError::fail_closed(format!("invalid meta.snapshot_dir '{}': {e}", meta.snapshot_dir))
+    })?;
+    if meta_dir_canon != expected_canon {
+        return Err(FaradayError::fail_closed(format!(
+            "snapshot meta.snapshot_dir '{}' does not match canonical snapshot directory '{}'",
+            meta_dir_canon.display(),
+            expected_canon.display()
+        )));
+    }
+    let meta_ws_canon = Path::new(&meta.workspace)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&meta.workspace));
+    let meta_ws_key = workspace_key(&meta_ws_canon);
+    if !meta.workspace_key.is_empty() && meta.workspace_key != meta_ws_key {
+        return Err(FaradayError::fail_closed(format!(
+            "snapshot '{snap_id}' meta.workspace_key '{}' does not match meta.workspace '{}' ({meta_ws_key})",
+            meta.workspace_key,
+            meta_ws_canon.display()
+        )));
+    }
+    if !snap_id.starts_with(&format!("snap-{meta_ws_key}-")) {
+        return Err(FaradayError::fail_closed(format!(
+            "snapshot '{snap_id}' id prefix does not match workspace key '{meta_ws_key}' for '{}'",
+            meta_ws_canon.display()
+        )));
+    }
+    if id.is_none() {
+        if let Some(ws) = workspace {
+            let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+            let expected_key = workspace_key(&ws_canon);
+            if meta_ws_key != expected_key || meta_ws_canon != ws_canon {
+                return Err(FaradayError::fail_closed(format!(
+                    "snapshot '{snap_id}' belongs to workspace '{}' and cannot be applied to '{}'",
+                    meta.workspace,
+                    ws_canon.display()
+                )));
+            }
+        }
+    }
+    Ok(meta)
 }
 
 /// Resolve a snapshot by id or git-root-scoped `LATEST-<ws_key>`.

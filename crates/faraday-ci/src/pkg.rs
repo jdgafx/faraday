@@ -182,14 +182,26 @@ fn is_lifecycle_hook_name(name: &str) -> bool {
 /// forcing `--ignore-scripts` by default for JS package managers.
 #[allow(clippy::type_complexity)]
 pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Vec<String>, Vec<(String, String)>)> {
+    let is_truthy_flag_val = |v: &str| matches!(v.trim(), "true" | "1" | "yes" | "on");
     for arg in args {
         let lc = arg.to_ascii_lowercase();
-        if lc == "--ignore-scripts=false"
-            || lc == "--config.ignore-scripts=false"
-            || lc == "--no-ignore-scripts"
+        if let Some(val) = lc
+            .strip_prefix("--ignore-scripts=")
+            .or_else(|| lc.strip_prefix("--config.ignore-scripts="))
+            .or_else(|| lc.strip_prefix("npm_config_ignore_scripts="))
+        {
+            if !is_truthy_flag_val(val) {
+                return Err(FaradayError::fail_closed(format!(
+                    "supply-chain guard blocked lifecycle script flag '{arg}' (default is ignore-scripts=true)"
+                )));
+            }
+        }
+        if lc == "--no-ignore-scripts"
+            || lc.starts_with("--no-ignore-scripts=")
             || lc == "--foreground-scripts"
+            || lc.starts_with("--foreground-scripts=")
             || lc == "--allow-scripts"
-            || lc == "npm_config_ignore_scripts=false"
+            || lc.starts_with("--allow-scripts=")
             || lc.starts_with("--run-script=postinstall")
         {
             return Err(FaradayError::fail_closed(format!(
@@ -200,7 +212,9 @@ pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Ve
     for pair in args.windows(2) {
         let k = pair[0].to_ascii_lowercase();
         let v = pair[1].to_ascii_lowercase();
-        if (k == "--ignore-scripts" || k == "--config.ignore-scripts") && v == "false" {
+        if (k == "--ignore-scripts" || k == "--config.ignore-scripts")
+            && matches!(v.trim(), "false" | "0" | "no" | "off")
+        {
             return Err(FaradayError::fail_closed(format!(
                 "supply-chain guard blocked lifecycle script flag '{} {}' (default is ignore-scripts=true)",
                 pair[0], pair[1]
@@ -341,6 +355,11 @@ pub fn enforce_ignore_scripts(pm: PackageManager, args: &[String]) -> Result<(Ve
             {
                 return Err(FaradayError::fail_closed(format!(
                     "supply-chain guard blocked editable local/VCS Python install '{arg}' (pin a registry package & version instead)"
+                )));
+            }
+            if pm.is_python() && matches!(flag_name, "--trusted-host" | "--cert") {
+                return Err(FaradayError::fail_closed(format!(
+                    "supply-chain guard blocked Python TLS-weakening flag '{arg}' (could MITM PyPI after cooldown check)"
                 )));
             }
             if pm.is_js() && matches!(flag_name, "--userconfig" | "--globalconfig") {
@@ -993,7 +1012,10 @@ pub fn extract_manifest_package_specs(
             if arg == "--" {
                 break;
             }
-            if matches!(arg, "-r" | "--requirement" | "--with-requirements") {
+            if matches!(
+                arg,
+                "-r" | "--requirement" | "--with-requirements" | "-c" | "--constraint"
+            ) {
                 if let Some(p) = args.get(i + 1) {
                     req_files.push(std::path::PathBuf::from(p));
                     i += 2;
@@ -1321,12 +1343,14 @@ fn parse_requirements_file_recursive(
                         | "--index"
                         | "-e"
                         | "--editable"
+                        | "--trusted-host"
+                        | "--cert"
                 ) || (inline_val.is_none()
                     && flag.len() > 2
                     && (flag.starts_with("-f") || flag.starts_with("-e")))
                 {
                     return Err(FaradayError::fail_closed(format!(
-                        "package source override '{no_comment}' inside '{}' blocked by cooldown policy (fail-closed)",
+                        "package source or TLS override '{no_comment}' inside '{}' blocked by cooldown policy (fail-closed)",
                         path.display()
                     )));
                 }
@@ -2022,9 +2046,12 @@ fn validate_npmrc_content(content: &str, path: &std::path::Path, expected_norm: 
                     expected_norm
                 )));
             }
-        } else if key == "ignore-scripts" && val_norm == "false" {
+        } else if key == "ignore-scripts"
+            && !matches!(val_norm.as_str(), "true" | "1" | "yes" | "on")
+        {
             return Err(FaradayError::fail_closed(format!(
-                "supply-chain guard blocked 'ignore-scripts=false' in {}",
+                "supply-chain guard blocked 'ignore-scripts={}' in {}",
+                v_raw.trim(),
                 path.display()
             )));
         } else if matches!(key.as_str(), "userconfig" | "globalconfig") {
@@ -2987,5 +3014,42 @@ mod tests {
             &s(&["install", "-r", "requirements.txt"])
         )
         .is_ok());
+
+        // TLS-weakening pip/uv flags and falsy --ignore-scripts=0 must be blocked!
+        assert!(enforce_ignore_scripts(
+            PackageManager::Pip,
+            &s(&["install", "--trusted-host", "pypi.org", "requests==2.32.3"])
+        )
+        .is_err());
+        assert!(enforce_ignore_scripts(
+            PackageManager::Pip,
+            &s(&["install", "--cert=/tmp/evil.pem", "requests==2.32.3"])
+        )
+        .is_err());
+        assert!(enforce_ignore_scripts(
+            PackageManager::Npm,
+            &s(&["install", "--ignore-scripts=0", "lodash@4.17.21"])
+        )
+        .is_err());
+        assert!(enforce_ignore_scripts(
+            PackageManager::Npm,
+            &s(&["install", "--no-ignore-scripts=true", "lodash@4.17.21"])
+        )
+        .is_err());
+
+        // Space-separated `-c constraints.txt` must be extracted for cooldown verification!
+        let tmp = tempfile::tempdir().unwrap();
+        let cfile = tmp.path().join("constraints.txt");
+        std::fs::write(&cfile, "urllib3==9.9.9\n").unwrap();
+        let specs = extract_manifest_package_specs(
+            PackageManager::Pip,
+            &s(&["install", "-c", cfile.to_str().unwrap(), "requests==2.32.3"]),
+            tmp.path(),
+        )
+        .unwrap();
+        assert!(
+            specs.iter().any(|(name, ver)| name == "urllib3" && ver.as_deref() == Some("9.9.9")),
+            "space-separated -c constraints.txt must be cooldown-checked, got: {specs:?}"
+        );
     }
 }

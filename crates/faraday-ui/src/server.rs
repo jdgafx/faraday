@@ -431,7 +431,7 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
         (Method::POST, "/api/setup/install-controls") => handle_setup_install_controls(req, state).await,
         (Method::GET, "/api/mdm") => {
             let cur_policy = state.live_policy.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
-            handle_get_mdm(&cur_policy, Path::new("faraday"))
+            handle_get_mdm(&cur_policy, &state.cfg.faraday_bin)
         }
         (Method::POST, "/api/hook/test") => handle_hook_test(req).await,
         (Method::POST, "/api/selftest") => handle_run_selftest(state).await,

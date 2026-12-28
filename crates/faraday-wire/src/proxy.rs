@@ -597,7 +597,7 @@ async fn handle_buffered_http(
             Err(LineReadError::Io) => return Ok(()),
         };
         total_header_bytes = total_header_bytes.saturating_add(line.len());
-        if total_header_bytes > MAX_TOTAL_HEADER_BYTES || headers.len() >= MAX_HEADER_COUNT {
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
             let mut inner = reader.into_inner();
             return write_http_error(
                 &mut inner,
@@ -613,6 +613,16 @@ async fn handle_buffered_http(
             .unwrap_or(&line);
         if trimmed.is_empty() {
             break;
+        }
+        if headers.len() >= MAX_HEADER_COUNT {
+            let mut inner = reader.into_inner();
+            return write_http_error(
+                &mut inner,
+                431,
+                "Request Header Fields Too Large",
+                "aggregate HTTP headers exceed limit (128 KiB / 256 headers)",
+            )
+            .await;
         }
         if trimmed.starts_with([' ', '\t']) {
             let mut inner = reader.into_inner();
@@ -782,7 +792,14 @@ async fn handle_buffered_http(
                 .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
                 .map(|(_, v)| v.as_str())
                 .unwrap_or("");
-            if provided != expected_auth {
+            use sha2::Digest;
+            let provided_hash = sha2::Sha256::digest(provided.as_bytes());
+            let expected_hash = sha2::Sha256::digest(expected_auth.as_bytes());
+            let mut diff: u8 = 0;
+            for (a, b) in provided_hash.iter().zip(expected_hash.iter()) {
+                diff |= a ^ b;
+            }
+            if diff != 0 {
                 let reason = "missing or invalid Proxy-Authorization session token";
                 let _ = state.record_event("proxy_auth_block", &default_tool, "proxy", "deny", reason, b"");
                 let mut inner = reader.into_inner();
@@ -999,9 +1016,16 @@ async fn handle_buffered_http(
     }
 
     // 2. Per-tool L7 host/method/path policy check
+    let has_ca = state.ephemeral_ca.is_some()
+        || state.ca_paths.as_ref().is_some_and(|c| c.exists());
+    let mut connect_will_mitm = false;
     if is_connect {
-        let has_ca = state.ephemeral_ca.is_some()
-            || state.ca_paths.as_ref().is_some_and(|c| c.exists());
+        if !allow_tls_mitm || upstream_tls.is_some() {
+            let reason = "nested CONNECT inside decrypted TLS tunnel is forbidden (fail-closed)";
+            let _ = state.record_event("connect_policy_block", &tool, &host, "deny", reason, target.as_bytes());
+            let mut inner = reader.into_inner();
+            return write_http_error(&mut inner, 403, "Forbidden", reason).await;
+        }
         if !has_ca {
             let allow_host_only = state.allow_hostname_only_connect
                 || state.policy.network.allow_hostname_only_connect;
@@ -1017,6 +1041,7 @@ async fn handle_buffered_http(
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
             }
         } else {
+            connect_will_mitm = true;
             // Check host + tool only (allows POST-only rules); method/path enforced on decrypted inner request.
             if let Err(reason) = state.policy.check_connect_host_and_tool(&tool, &host) {
                 let _ = state.record_event("policy_block", &tool, &host, "deny", &reason, target.as_bytes());
@@ -1037,8 +1062,9 @@ async fn handle_buffered_http(
         return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
     }
 
-    // 3. Budget circuit breaker (charges `state.cost_per_request_usd`; skipped on decrypted inner CONNECT)
-    if !skip_budget_charge {
+    // 3. Budget circuit breaker (charges `state.cost_per_request_usd`; when CONNECT will be
+    // MITM-decrypted, charge every decrypted inner HTTP request instead of skipping inner checks)
+    if !skip_budget_charge && !connect_will_mitm {
         if let Err(reason) = state.check_budget(state.cost_per_request_usd) {
             let _ = state.record_event("budget_block", &tool, &host, "deny", &reason, target.as_bytes());
             let mut inner = reader.into_inner();
@@ -1116,7 +1142,7 @@ async fn handle_buffered_http(
 
     if is_connect {
         // Ephemeral in-memory CA OR persistent local CA TLS inspection: mint leaf cert BEFORE 200!
-        if allow_tls_mitm {
+        if connect_will_mitm {
             let minted = if let Some(ref eph) = state.ephemeral_ca {
                 Some(eph.mint_host_server_config(&host))
             } else {
@@ -1126,76 +1152,79 @@ async fn handle_buffered_http(
                     .filter(|c| c.exists())
                     .map(|ca| tls::mint_host_server_config(ca, &host))
             };
-            if let Some(mint_res) = minted {
-                let server_cfg = match mint_res {
-                    Ok(cfg) => cfg,
-                    Err(e) => {
-                        let msg = format!("fail-closed TLS leaf mint error: {e}");
-                        let _ = state.record_event("tls_ca_error", &tool, &host, "deny", &msg, host.as_bytes());
-                        return write_http_error(&mut inner, 502, "Bad Gateway", &msg).await;
-                    }
-                };
-                inner
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                inner.flush().await?;
+            let Some(mint_res) = minted else {
+                let msg = "fail-closed TLS CA unavailable before leaf mint (refusing opaque fallback)";
+                let _ = state.record_event("tls_ca_error", &tool, &host, "deny", msg, host.as_bytes());
+                return write_http_error(&mut inner, 502, "Bad Gateway", msg).await;
+            };
+            let server_cfg = match mint_res {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let msg = format!("fail-closed TLS leaf mint error: {e}");
+                    let _ = state.record_event("tls_ca_error", &tool, &host, "deny", &msg, host.as_bytes());
+                    return write_http_error(&mut inner, 502, "Bad Gateway", &msg).await;
+                }
+            };
+            inner
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            inner.flush().await?;
 
-                let acceptor = TlsAcceptor::from(server_cfg);
-                return match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(inner)).await {
-                    Ok(Ok(tls_stream)) => {
-                        if let Err(e) = state.record_event(
-                            "tls_inspect",
-                            &tool,
-                            &host,
-                            "allow",
-                            "CONNECT decrypted for DLP inspection",
-                            host.as_bytes(),
-                        ) {
-                            let mut s = tls_stream;
-                            return write_http_error(
-                                &mut s,
-                                500,
-                                "Internal Server Error",
-                                &format!("audit log failure (fail-closed): {e}"),
-                            )
-                            .await;
-                        }
-                        let boxed: Box<dyn AsyncRw> = Box::new(tls_stream);
-                        Box::pin(handle_buffered_http(
-                            BufReader::new(boxed),
-                            tool,
-                            state,
-                            false,
-                            Some((host, port)),
-                            Some(addrs[0]),
-                            true,
-                        ))
-                        .await
+            let acceptor = TlsAcceptor::from(server_cfg);
+            return match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(inner)).await {
+                Ok(Ok(tls_stream)) => {
+                    if let Err(e) = state.record_event(
+                        "tls_inspect",
+                        &tool,
+                        &host,
+                        "allow",
+                        "CONNECT decrypted for DLP inspection",
+                        host.as_bytes(),
+                    ) {
+                        let mut s = tls_stream;
+                        return write_http_error(
+                            &mut s,
+                            500,
+                            "Internal Server Error",
+                            &format!("audit log failure (fail-closed): {e}"),
+                        )
+                        .await;
                     }
-                    Ok(Err(e)) => {
-                        let _ = state.record_event(
-                            "tls_handshake_error",
-                            &tool,
-                            &host,
-                            "deny",
-                            &format!("TLS inspection handshake failed: {e}"),
-                            host.as_bytes(),
-                        );
-                        Ok(())
-                    }
-                    Err(_) => {
-                        let _ = state.record_event(
-                            "tls_handshake_timeout",
-                            &tool,
-                            &host,
-                            "deny",
-                            "TLS inspection client handshake timed out",
-                            host.as_bytes(),
-                        );
-                        Ok(())
-                    }
-                };
-            }
+                    let boxed: Box<dyn AsyncRw> = Box::new(tls_stream);
+                    Box::pin(handle_buffered_http(
+                        BufReader::new(boxed),
+                        tool,
+                        state,
+                        false,
+                        Some((host, port)),
+                        Some(addrs[0]),
+                        false,
+                    ))
+                    .await
+                }
+                Ok(Err(e)) => {
+                    let _ = state.record_event(
+                        "tls_handshake_error",
+                        &tool,
+                        &host,
+                        "deny",
+                        &format!("TLS inspection handshake failed: {e}"),
+                        host.as_bytes(),
+                    );
+                    Ok(())
+                }
+                Err(_) => {
+                    let _ = state.record_event(
+                        "tls_handshake_timeout",
+                        &tool,
+                        &host,
+                        "deny",
+                        "TLS inspection client handshake timed out",
+                        host.as_bytes(),
+                    );
+                    Ok(())
+                }
+            };
         }
 
         // Explicitly allowed hostname-only tunnel (already passed write-policy + SSRF checks above)
@@ -1285,8 +1314,13 @@ async fn handle_buffered_http(
             }
             let _ = up_w.shutdown().await;
         };
+        let st_u2c = Arc::clone(&state);
+        let tool_u2c = tool.clone();
+        let host_u2c = host.clone();
         let u2c = async move {
+            const METER_CHUNK_BYTES: usize = 64 * 1024;
             let mut buf = [0u8; 8192];
+            let mut unmetered_down_bytes = 0usize;
             loop {
                 let n = match tokio::time::timeout(
                     std::time::Duration::from_secs(120),
@@ -1299,6 +1333,25 @@ async fn handle_buffered_http(
                     Ok(Err(_)) => break,
                 };
                 saw_upstream_resp.store(true, std::sync::atomic::Ordering::Release);
+                unmetered_down_bytes = unmetered_down_bytes.saturating_add(n);
+                if unmetered_down_bytes >= METER_CHUNK_BYTES {
+                    let charges = unmetered_down_bytes / METER_CHUNK_BYTES;
+                    unmetered_down_bytes %= METER_CHUNK_BYTES;
+                    for _ in 0..charges {
+                        if let Err(reason) = st_u2c.check_budget(st_u2c.cost_per_request_usd) {
+                            let _ = st_u2c.record_event(
+                                "budget_block",
+                                &tool_u2c,
+                                &host_u2c,
+                                "deny",
+                                &reason,
+                                host_u2c.as_bytes(),
+                            );
+                            let _ = cli_w.shutdown().await;
+                            return;
+                        }
+                    }
+                }
                 if cli_w.write_all(&buf[..n]).await.is_err() {
                     break;
                 }
