@@ -1223,7 +1223,7 @@
 
     const dr = data.dry_run;
     if (dr) {
-      $('p-backend').textContent = `Linux LL v${dr.landlock_abi ?? '?'}`;
+      $('p-backend').textContent = dr.landlock_abi != null ? `Linux LL v${dr.landlock_abi}` : 'Linux (no Landlock)';
       $('p-backend-sub').textContent = `${dr.namespaces.length} namespaces · ${dr.seccomp_blocked_syscalls.length} syscalls blocked`;
       renderSandboxLayers(dr, data.policy);
     } else {
@@ -1253,7 +1253,7 @@
       <div class="kv-grid" style="margin-bottom:12px;">
         <div class="kv-k">backend</div><div class="kv-v c-ok">${esc(dr.backend)}</div>
         <div class="kv-k">namespaces</div><div class="kv-v">${esc(dr.namespaces.join(', '))}</div>
-        <div class="kv-k">landlock_abi</div><div class="kv-v">v${esc(dr.landlock_abi)}</div>
+        <div class="kv-k">landlock_abi</div><div class="kv-v">${dr.landlock_abi != null ? 'v' + esc(dr.landlock_abi) : 'unavailable'}</div>
         <div class="kv-k">unset_sockets</div><div class="kv-v">${esc(dr.unset_sockets.join(', '))}</div>
         <div class="kv-k">masked_files</div><div class="kv-v">${esc(dr.masked_secret_files.length ? dr.masked_secret_files.join(', ') : 'none in workspace root')}</div>
         <div class="kv-k">pid_note</div><div class="kv-v c-dim">${esc(dr.pid_limit_note)}</div>

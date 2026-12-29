@@ -2854,4 +2854,135 @@ network:
             "foreign secret in OAuth refresh body must be hard-blocked"
         );
     }
+
+    #[tokio::test]
+    async fn fuzz_http_parser_and_chunked_smuggling_never_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = Policy::default();
+        policy.apply_preset(faraday_core::AgentPreset::Claude);
+        let key = faraday_core::load_or_create_signing_key(dir.path()).unwrap();
+        let state = Arc::new(WireState {
+            session_id: "fuzz-http".to_string(),
+            policy,
+            vault: PhantomVault::new(),
+            signing_key: key,
+            receipt_log: dir.path().join("r.jsonl"),
+            ocsf_log: dir.path().join("o.jsonl"),
+            bridge_hmac_key: vec![7u8; 32],
+            ca_paths: None,
+            ephemeral_ca: None,
+            extra_upstream_ca_pem: None,
+            allow_hostname_only_connect: false,
+            cost_per_request_usd: 0.0,
+            allow_unattributed_tcp: true,
+            required_proxy_auth: None,
+            dns_override: None,
+            spent_usd: Arc::new(Mutex::new(0.0)),
+            request_count: Arc::new(Mutex::new(0)),
+            tainted: Arc::new(Mutex::new(false)),
+            dns_lookups: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let mut seed: u64 = 0x4854_5450_F00D_1234;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let adversarial_corpus: &[&[u8]] = &[
+            b"",
+            b"\r\n\r\n",
+            b"GARBAGE\r\n\r\n",
+            b"GET http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+            b"POST http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n\r\n",
+            b"POST http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
+            b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n",
+            b"CONNECT api.github.com:443 HTTP/1.1\r\nHost: evil.com:443\r\n\r\n",
+            b"GET /relative HTTP/1.1\r\nHost: api.github.com\r\nX-Null: a\x00b\r\n\r\n",
+            b"GET http://api.github.com/ HTTP/1.1\r\nHost: api.github.com\r\nBadHeaderNoColon\r\n\r\n",
+        ];
+
+        // 1. Corpus of malformed/smuggling requests must never panic, hang, or return 2xx
+        for (idx, raw) in adversarial_corpus.iter().enumerate() {
+            let (mut c, s) = tokio::io::duplex(16 * 1024);
+            let st = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                handle_buffered_http(
+                    BufReader::new(Box::new(s) as Box<dyn AsyncRw>),
+                    "curl".to_string(),
+                    st,
+                    false,
+                    None,
+                    None,
+                    true,
+                )
+                .await
+            });
+            let _ = c.write_all(raw).await;
+            let _ = c.shutdown().await;
+            let mut out = Vec::new();
+            let read_res = tokio::time::timeout(std::time::Duration::from_secs(2), c.read_to_end(&mut out)).await;
+            assert!(read_res.is_ok(), "corpus[{idx}]: proxy hung reading response");
+            let join_res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+            assert!(
+                matches!(join_res, Ok(Ok(_))),
+                "corpus[{idx}]: proxy task timed out or panicked: {join_res:?}"
+            );
+            let resp_str = String::from_utf8_lossy(&out);
+            if idx >= 3 {
+                assert!(
+                    resp_str.starts_with("HTTP/1.1 400")
+                        || resp_str.starts_with("HTTP/1.1 403")
+                        || resp_str.starts_with("HTTP/1.1 413"),
+                    "corpus[{idx}]: expected 400/403/413 rejection on smuggling/SSRF/oversized request, got: {resp_str:?}"
+                );
+            }
+        }
+
+        // 2. 100 randomized raw byte streams must never panic
+        for case in 0..100 {
+            let len = (next() % 256) as usize + 1;
+            let mut buf = Vec::with_capacity(len + 4);
+            for _ in 0..len {
+                let b = match next() % 12 {
+                    0 => b'\r',
+                    1 => b'\n',
+                    2 => b':',
+                    3 => b' ',
+                    4 => b'\0',
+                    _ => (next() & 0xFF) as u8,
+                };
+                buf.push(b);
+            }
+            buf.extend_from_slice(b"\r\n\r\n");
+
+            let (mut c, s) = tokio::io::duplex(8 * 1024);
+            let st = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                handle_buffered_http(
+                    BufReader::new(Box::new(s) as Box<dyn AsyncRw>),
+                    "curl".to_string(),
+                    st,
+                    false,
+                    None,
+                    None,
+                    true,
+                )
+                .await
+            });
+            let _ = c.write_all(&buf).await;
+            let _ = c.shutdown().await;
+            let mut out = Vec::new();
+            let read_res = tokio::time::timeout(std::time::Duration::from_secs(2), c.read_to_end(&mut out)).await;
+            assert!(read_res.is_ok(), "case {case}: proxy hung reading response on random stream");
+            let join_res = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
+            assert!(
+                matches!(join_res, Ok(Ok(_))),
+                "case {case}: proxy task timed out or panicked on random stream: {join_res:?}"
+            );
+        }
+    }
 }

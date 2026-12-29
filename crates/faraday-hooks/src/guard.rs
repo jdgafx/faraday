@@ -879,4 +879,39 @@ mod tests {
         // Specific non-OR find -delete remains allowed
         assert!(evaluate_pre_tool("find . -name '*.pyc' -delete").allow);
     }
+
+    #[test]
+    fn fuzz_shell_guard_never_panics_and_stays_fast() {
+        let mut seed: u64 = 0x5348_454C_4C47_5541;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let pieces = [
+            "rm", "-rf", "/", "~", "$HOME", "find", ".", "-delete", "!", "-o", ",", "git",
+            "clean", "-fdx", "--force", "python3.12", "-c", "shutil.rmtree", "subprocess",
+            "|", "&&", ";", "$(", "`", "'", "\"", "\\", "$'\\162m'", "$'\\x72m'", "<<EOF\n",
+            "\nEOF", "\0", "🚀", "echo", "safe", "()", "{", "}",
+        ];
+
+        let start = Instant::now();
+        for _ in 0..500 {
+            let n = (next() % 20) as usize + 1;
+            let mut cmd = String::new();
+            for _ in 0..n {
+                cmd.push_str(pieces[(next() as usize) % pieces.len()]);
+                cmd.push(' ');
+            }
+            let _ = evaluate_pre_tool(&cmd);
+            let _ = evaluate_post_tool(&cmd);
+        }
+        let elapsed_ms = start.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 2000,
+            "500 fuzzed shell guard evaluations took {elapsed_ms}ms (expected <2000ms)"
+        );
+    }
 }

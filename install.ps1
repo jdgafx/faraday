@@ -1,11 +1,12 @@
-﻿# Faraday one-command Windows installer — https://github.com/jdgafx/faraday
+# Faraday one-command Windows installer — https://github.com/jdgafx/faraday
 # Usage:
 #   irm https://raw.githubusercontent.com/jdgafx/faraday/main/install.ps1 | iex
 param(
     [string]$Repo = "jdgafx/faraday",
     [string]$Version = "latest",
     [string]$InstallDir = "$env:USERPROFILE\.local\bin",
-    [switch]$SkipWslBootstrap
+    [switch]$SkipWslBootstrap,
+    [switch]$SkipDoctor
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,8 +68,6 @@ try {
 
     & (Join-Path $InstallDir "faraday.exe") --version
     if ($LASTEXITCODE -ne 0) { throw "faraday.exe --version failed with exit code $LASTEXITCODE" }
-    & (Join-Path $InstallDir "faraday.exe") doctor
-    if ($LASTEXITCODE -ne 0) { throw "faraday.exe doctor reported host readiness failure (exit code $LASTEXITCODE)" }
 
     if (-not $SkipWslBootstrap -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
         & wsl.exe --status *> $null
@@ -89,6 +88,11 @@ try {
             $shBody | & wsl.exe -- env "FARADAY_REPO=$Repo" sh -s -- --yes --version "$Version"
             if ($LASTEXITCODE -ne 0) { throw "WSL2 bootstrap failed with exit code $LASTEXITCODE" }
         }
+    }
+
+    if (-not $SkipDoctor) {
+        & (Join-Path $InstallDir "faraday.exe") doctor
+        if ($LASTEXITCODE -ne 0) { throw "faraday.exe doctor reported host readiness failure (exit code $LASTEXITCODE; re-run with -SkipDoctor only if you accept degraded checks)" }
     }
 
     Write-Log "Done! Open a new terminal and run: faraday doctor"

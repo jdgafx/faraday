@@ -193,11 +193,13 @@ configure_apparmor_if_requested() {
   verify_root_binary() {
     target_label="$1"
     target_bin="$2"
-    [ -f "$target_bin" ] && [ ! -L "$target_bin" ] \
-      || die "--configure-apparmor refused: ${target_label} '${target_bin}' must be a regular root-owned file"
+    if [ ! -f "$target_bin" ] || [ -L "$target_bin" ]; then
+      die "--configure-apparmor refused: ${target_label} '${target_bin}' must be a regular root-owned file"
+    fi
     resolved_bin="$(readlink -f "$target_bin" 2>/dev/null || true)"
-    [ -n "$resolved_bin" ] && [ -f "$resolved_bin" ] && [ ! -L "$resolved_bin" ] \
-      || die "--configure-apparmor refused: failed to resolve canonical regular file path for ${target_label}"
+    if [ -z "$resolved_bin" ] || [ ! -f "$resolved_bin" ] || [ -L "$resolved_bin" ]; then
+      die "--configure-apparmor refused: failed to resolve canonical regular file path for ${target_label}"
+    fi
     case "$resolved_bin" in
       *[[:space:]\"\{\}\\]*)
         die "--configure-apparmor refused: ${target_label} path '${resolved_bin}' contains unsafe AppArmor characters"
@@ -215,8 +217,9 @@ configure_apparmor_if_requested() {
     esac
     anc="$(dirname "$resolved_bin")"
     while :; do
-      [ -d "$anc" ] && [ ! -L "$anc" ] \
-        || die "--configure-apparmor refused: ancestor '${anc}' is not a real directory"
+      if [ ! -d "$anc" ] || [ -L "$anc" ]; then
+        die "--configure-apparmor refused: ancestor '${anc}' is not a real directory"
+      fi
       anc_uid="$(stat -c '%u' "$anc" 2>/dev/null || true)"
       [ "$anc_uid" = "0" ] \
         || die "--configure-apparmor refused: ancestor directory '${anc}' is owned by uid '${anc_uid:-unknown}' (must be owned by root / uid 0)"

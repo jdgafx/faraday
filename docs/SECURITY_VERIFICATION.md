@@ -94,3 +94,26 @@ A 6-round adversarial cold security review across three independent model famili
 | **CI Diff Gate & Package Guard (`faraday-ci`)** | Blocked `--trusted-host` / `--cert` in Python CLI args & requirements, space-separated `-c`/`--constraint`, and all falsy `--ignore-scripts` / `.npmrc` spellings; stateful `CommentScanState` with postimage seeding, JS/TS multi-line backtick template `${ ... }` brace stack, JS regex-literal scanning (`[...]` classes & division `/` handling), unmatched `*/` rollback, and `.test()` method-call exclusion | `14/14` `faraday-ci` tests **PASS** |
 | **Hook Guard, Snapshots, Shims, Windows, UI & CLI** | Blocked negated (`!`/`-not`), OR (`-o`/`-or`), comma (`,`), and pre-filter `find ... -delete`, grouped `git clean` flags (`--force`/`--dirs`/`-ff -dd`), aliased/from-imported Python `subprocess`, versioned interpreters, and octal ANSI-C escapes; strict `SHIM_AGENTS` allowlist; `0600` snapshots + canonical `meta.snapshot_dir`/`workspace_key` binding; SemVer prerelease rejection at `0.55.0-*`; `state.cfg.faraday_bin` in UI MDM; atomic `O_CREAT\|O_EXCL\|O_NOFOLLOW` policy YAML writer refusing symlinks | `76/76` workspace tests (**`62/62` local + `14/14` real-kernel AWS VPS**), dual-family cold review **`VERDICT: PASS`** |
 
+---
+
+## 7. Pre-Release Shippability Gauntlet, Parser Fuzzing & Dual-Family VPS Cold Review (`2026-12-29`)
+
+Executed all three shippability verification tracks prior to `v0.1.9` / `v0.2.0`:
+
+- **Post-`v0.1.8` E2E CLI, Live MCP Firewall & `faraday ui` Auth/CSRF Gauntlet:**
+  - Verified live `faraday ui` 256-bit session token boot, `GET /api/overview` unauthenticated `401`, invalid `?token=` `403`, valid `?token=` `302` setting `HttpOnly; SameSite=Strict` cookie, authenticated `200` with full security headers (`CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`), DNS-rebinding (`Host: evil.com` + duplicate `Host`) `403`, CSRF (`Origin: https://evil.com`, missing `Origin`) `403`, non-JSON `Content-Type: text/plain` `415`, unauthenticated POST `401`, and authenticated `POST /api/hook/test` (`rm -rf /` blocked in `pre` mode).
+  - Verified live `faraday mcp-wrap` stdio firewall (normal `tools/list` & `tools/call` allowed, server-initiated `sampling/createMessage` blocked, outbound AWS key in `tools/call` blocked by DLP), `faraday tls init` (`0600` CA key), `faraday hook pre` (negated `find ... -delete` exit `2`), `faraday tui --render-once` across all 4 tabs, and 9-harness `faraday mdm export`.
+  - Fixed null `landlock_abi` display in `crates/faraday-ui/assets/index.html` (`Linux (no Landlock)` / `unavailable` instead of `Linux LL v?` / bare `v`).
+- **Deterministic Adversarial Parser Fuzz & Stress Suites (5 parsers, `81/81` workspace tests):**
+  - Added `fuzz_dlp_decoders_and_redactor_never_panic_or_leak` (`faraday-wire/src/dlp.rs` — 400 randomized escape/encoding payloads + 100 raw/Base64/hex/`\uXXXX` canary scans & redaction leak checks).
+  - Added `fuzz_mcp_jsonrpc_parser_and_firewall_never_panic` (`faraday-wire/src/mcp.rs` — 400 randomized JSON-RPC fragments, 160-deep nesting, server-initiated method allowlist enforcement).
+  - Added `fuzz_http_parser_and_chunked_smuggling_never_panic` (`faraday-wire/src/proxy.rs` — smuggling/SSRF/CONNECT corpus asserted `400`/`403` + 100 randomized byte streams asserting zero panics/hangs).
+  - Added `fuzz_shell_guard_never_panics_and_stays_fast` (`faraday-hooks/src/guard.rs` — 500 randomized shell/escape/heredoc commands `< 2s`).
+  - Added `fuzz_verify_diff_state_machine_never_panics` (`faraday-ci/src/verify_diff.rs` — 250 randomized malformed unified diffs with JS/TS template strings, regex literals, and Rust `#[cfg(test)] mod tests`).
+- **Cross-OS Installer, Supply-Chain CI & Real-Kernel VPS Verification:**
+  - Fixed 3 `shellcheck` `SC2015` warnings in `install.sh` (`sh -n` + `shellcheck` clean).
+  - Hardened `install.ps1` (added `-SkipDoctor`, moved WSL2 bootstrap ahead of `doctor`), added PowerShell AST syntax validation to `ci.yml` (fixing `doctor || exit 0` step short-circuit), added native ARM64 Linux runtime smoke test on `ubuntu-24.04-arm`, published `install.ps1` + checksum in `release.yml`, added `verify-installer-windows` post-release smoke test, scoped `contents: write` strictly to `publish`, and set `persist-credentials: false` across checkouts.
+  - Verified updated `install.sh --version v0.1.8` live on real-kernel AWS EC2 VPS (`Linux 7.0.0-1021-aws`, Landlock ABI v8): SHA-256 verified, `faraday doctor` `ready: true`, **`12/12` `faraday selftest --json` PASS**.
+  - **Dual-family VPS cold review (`openai-codex/gpt-6-luna` + `openrouter/meta/muse-ember-1.1`):** 0 P0 findings; all actionable P1/P2 findings (`ci.yml` Windows step short-circuit, `proxy.rs` timeout/panic/status assertions, `dlp.rs` redaction leak assertion, `release.yml` least-privilege permissions & `persist-credentials: false`, `env:` hygiene) fixed and re-verified with `clippy -D warnings` + workspace tests.
+
+

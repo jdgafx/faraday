@@ -2624,4 +2624,69 @@ mod tests {
             "allowed server-initiated request must emit sanitized_message"
         );
     }
+
+    #[test]
+    fn fuzz_mcp_jsonrpc_parser_and_firewall_never_panic() {
+        let mut seed: u64 = 0x4D43_5046_555A_5A01;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let frags = [
+            "{", "}", "[", "]", ":", ",", "\"jsonrpc\":\"2.0\"", "\"id\":1", "\"id\":null",
+            "\"method\":\"tools/call\"", "\"method\":\"sampling/createMessage\"",
+            "\"method\":\"elicitation/create\"", "\"params\":{}", "\"result\":{}", "\"a\":1",
+            "\"\\u0041\"", "\\\\", "\"", "null", "true", "12345", "\0", "\n",
+        ];
+
+        // 1. 400 malformed/random JSON-RPC strings through duplicate-key parser
+        for _ in 0..400 {
+            let n = (next() % 24) as usize + 1;
+            let mut raw = String::new();
+            for _ in 0..n {
+                raw.push_str(frags[(next() as usize) % frags.len()]);
+            }
+            if let Ok(val) = parse_json_no_duplicate_keys(&raw) {
+                let mut fw = McpFirewallState::new(3);
+                let _ = fw.inspect_client_message(&val, false);
+                let _ = fw.inspect_server_initiated_message(&val);
+                let _ = fw.inspect_server_message_for_request(&val, Some("tools/call"), Some("echo"), None);
+            }
+        }
+
+        // 2. Deeply nested JSON objects/arrays must not stack-overflow or panic
+        let mut deep_obj = String::new();
+        for _ in 0..160 {
+            deep_obj.push_str("{\"a\":");
+        }
+        deep_obj.push('1');
+        for _ in 0..160 {
+            deep_obj.push('}');
+        }
+        let _ = parse_json_no_duplicate_keys(&deep_obj);
+
+        // 3. Server-initiated non-allowlisted methods must ALWAYS be blocked
+        for method in [
+            "sampling/createMessage",
+            "sampling/anything",
+            "elicitation/create",
+            "tools/call",
+            "admin/exec",
+            "",
+        ] {
+            let mut fw = McpFirewallState::new(3);
+            let msg = json!({"jsonrpc": "2.0", "id": 42, "method": method, "params": {}});
+            let dec = fw.inspect_server_initiated_message(&msg);
+            assert!(!dec.allow, "server-initiated method '{method}' must be blocked");
+        }
+        // Allowlisted server-initiated methods (ping, roots/list) remain allowed
+        for allowed in ["ping", "roots/list"] {
+            let mut fw = McpFirewallState::new(3);
+            let msg = json!({"jsonrpc": "2.0", "id": 43, "method": allowed, "params": {}});
+            assert!(fw.inspect_server_initiated_message(&msg).allow);
+        }
+    }
 }

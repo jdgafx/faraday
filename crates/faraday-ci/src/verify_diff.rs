@@ -2084,4 +2084,48 @@ index 111..222 100644
             rep_div.violations
         );
     }
+
+    #[test]
+    fn fuzz_verify_diff_state_machine_never_panics() {
+        let mut seed: u64 = 0xD1FF_57A7_E001_BEEF;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let lines = [
+            "diff --git a/tests/a.test.ts b/tests/a.test.ts",
+            "diff --git a/src/lib.rs b/src/lib.rs",
+            "--- a/tests/a.test.ts",
+            "+++ b/tests/a.test.ts",
+            "@@ -1,4 +1,4 @@",
+            "-expect(x).toBe(1);",
+            "+const s = `${ /[/}`]/.test(x) } /* ` */`;",
+            "+/* open comment",
+            "+*/ close comment",
+            "+// line comment ` ${",
+            "+#[cfg(test)] mod tests {",
+            "+assert!(true);",
+            "-assert_eq!(1, 1);",
+            "+}",
+            "+`template ${ `nested ${ 1 / /}/ }` }`",
+            "+/* */ */ /*",
+            "+\\` \\\" \\' \\/",
+            "Binary files a/tests/a.bin and b/tests/a.bin differ",
+            "rename from tests/a.test.ts",
+            "rename to src/a.ts",
+        ];
+
+        for _ in 0..250 {
+            let n = (next() % 24) as usize + 1;
+            let mut diff = String::new();
+            for _ in 0..n {
+                diff.push_str(lines[(next() as usize) % lines.len()]);
+                diff.push('\n');
+            }
+            let _ = verify_diff(&diff, "", &VerifyDiffOptions::default());
+        }
+    }
 }

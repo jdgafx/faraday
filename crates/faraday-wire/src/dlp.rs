@@ -833,4 +833,73 @@ mod tests {
             "expected middle-embedded secret inside >64 KiB PNG Base64 to be caught"
         );
     }
+
+    #[test]
+    fn fuzz_dlp_decoders_and_redactor_never_panic_or_leak() {
+        let mut seed: u64 = 0x5EED_D1D0_F00D_CAFE;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let tokens = [
+            "\\u", "\\u0041", "\\uD83D", "\\uDC00", "\\uZZZZ", "\\x41", "\\xZZ", "%25", "%41",
+            "%ZZ", "==", "A", "K", "I", "A", "-", ".", "_", "/", "+", "\"", "\\", "\0", "\r",
+            "\n", "🚀", "é", "AKIA", "ghp_", "sk-ant-", "BEGIN PRIVATE KEY",
+        ];
+
+        // 1. 400 deterministic adversarial random payloads: must never panic or hang
+        for case in 0..400 {
+            let len = (next() % 48) as usize + 1;
+            let mut s = String::with_capacity(len * 6);
+            for _ in 0..len {
+                s.push_str(tokens[(next() as usize) % tokens.len()]);
+            }
+            let _ = scan_outbound_payload(&s);
+            let (redacted, rep) = redact_outbound_payload(&s);
+            if rep.blocked {
+                assert!(!redacted.is_empty(), "case {case}: redacted output unexpectedly empty");
+            }
+        }
+
+        // 2. Embedded real-format canary wrapped in random prefix/suffix/separators must always be caught
+        let canary = "AKIAIOSFODNN7EXAMPLE";
+        for case in 0..100 {
+            let pre_len = (next() % 12) as usize;
+            let suf_len = (next() % 12) as usize;
+            let mut payload = String::new();
+            for _ in 0..pre_len {
+                payload.push_str(tokens[(next() as usize) % 10]);
+            }
+            payload.push(' ');
+            match case % 4 {
+                0 => payload.push_str(canary),
+                1 => {
+                    use base64::Engine;
+                    payload.push_str(&base64::engine::general_purpose::STANDARD.encode(canary));
+                }
+                2 => payload.push_str(&hex::encode(canary)),
+                _ => payload.push_str(&format!("\\u0041{}", &canary[1..])),
+            }
+            payload.push(' ');
+            for _ in 0..suf_len {
+                payload.push_str(tokens[(next() as usize) % 10]);
+            }
+            let rep = scan_outbound_payload(&payload);
+            assert!(
+                rep.blocked,
+                "case {case} (mode {}): failed to detect canary in fuzzed payload: {payload:?}",
+                case % 4
+            );
+            let (redacted, red_rep) = redact_outbound_payload(&payload);
+            assert!(red_rep.blocked);
+            assert!(
+                !redacted.contains(canary),
+                "case {case} (mode {}): redacted output leaked raw canary: {redacted:?}",
+                case % 4
+            );
+        }
+    }
 }

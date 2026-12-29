@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -44,6 +44,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,6 +59,14 @@ jobs:
 
       - name: Build static release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin faraday
+
+      - name: Runtime smoke-test aarch64-unknown-linux-musl binary on native ARM64
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          ./target/aarch64-unknown-linux-musl/release/faraday --version
+          ./target/aarch64-unknown-linux-musl/release/faraday doctor --json --home /tmp/faraday-arm64-home || true
+          ./target/aarch64-unknown-linux-musl/release/faraday mdm export --out /tmp/faraday-arm64-mdm
+          ./target/aarch64-unknown-linux-musl/release/faraday tui --render-once --tab overview --width 120 --height 32 --no-color --home /tmp/faraday-arm64-home >/dev/null
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -111,18 +121,23 @@ jobs:
     name: Publish GitHub Release & SHA256SUMS
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Include install.sh and generate SHA256SUMS.txt
+      - name: Include installers and generate SHA256SUMS.txt
         run: |
           cp install.sh artifacts/install.sh
+          cp install.ps1 artifacts/install.ps1
           cd artifacts
-          sha256sum faraday-* install.sh > SHA256SUMS.txt
+          sha256sum faraday-* install.sh install.ps1 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish Release
@@ -134,6 +149,7 @@ jobs:
             artifacts/faraday-*.tar.gz
             artifacts/faraday-*.zip
             artifacts/install.sh
+            artifacts/install.ps1
             artifacts/SHA256SUMS.txt
 
   verify-installer:
@@ -142,6 +158,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run install.sh against published GitHub Release
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
@@ -157,3 +175,29 @@ jobs:
           FARADAY_REPO="${GITHUB_REPOSITORY}" sh ./install.sh --yes --configure-apparmor --version "$TAG"
           /usr/local/bin/faraday doctor --json
           /usr/local/bin/faraday selftest --json
+
+  verify-installer-windows:
+    name: Smoke-test one-command install.ps1 on clean Windows
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run install.ps1 against published GitHub Release
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:INPUT_TAG
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$') {
+            throw "Invalid release tag: $tag"
+          }
+          $dir = Join-Path $env:TEMP "faraday-win-release-smoke"
+          .\install.ps1 -Repo "$env:TARGET_REPO" -Version "$tag" -InstallDir "$dir" -SkipWslBootstrap -SkipDoctor
+          & (Join-Path $dir "faraday.exe") --version
+          & (Join-Path $dir "faraday.exe") mdm export --out (Join-Path $env:TEMP "faraday-win-release-mdm")
