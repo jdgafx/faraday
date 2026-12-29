@@ -870,7 +870,26 @@ async fn handle_buffered_http(
                 "gzip" | "x-gzip" => {
                     content_encoding_kind = Some("gzip");
                     match crate::inflate::decompress_gzip_bounded(&body, max_body) {
-                        Ok(dec) => dlp_body_bytes = Some(dec),
+                        Ok(mut dec) => {
+                            // Unwrap nested gzip-inside-gzip up to depth 3 within max_body budget
+                            for _ in 0..2 {
+                                if dec.len() >= 2 && dec[0] == 0x1f && dec[1] == 0x8b {
+                                    match crate::inflate::decompress_gzip_bounded(&dec, max_body) {
+                                        Ok(inner_dec) => dec = inner_dec,
+                                        Err(crate::inflate::InflateError::TooLarge) => {
+                                            let reason = "nested gzip request body exceeds max_body_bytes";
+                                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
+                                            let mut inner = reader.into_inner();
+                                            return write_http_error(&mut inner, 413, "Payload Too Large", reason).await;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            dlp_body_bytes = Some(dec);
+                        }
                         Err(crate::inflate::InflateError::TooLarge) => {
                             let reason = "gzip request body exceeds max_body_bytes after decompression";
                             let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
@@ -941,7 +960,19 @@ async fn handle_buffered_http(
     let body_is_valid_utf8 = std::str::from_utf8(raw_body_for_dlp).is_ok();
     let body_str = String::from_utf8_lossy(raw_body_for_dlp).to_string();
     let meta_dlp = dlp::scan_outbound_payload(&meta_buf);
-    let body_dlp = dlp::scan_outbound_payload(&body_str);
+    let mut body_dlp = dlp::scan_outbound_payload(&body_str);
+    // Also decode UTF-16 LE/BE bodies (BOM, `charset=utf-16*`, or NUL-interleaved ASCII) so UTF-16
+    // text bodies cannot smuggle secrets past UTF-8 DLP patterns!
+    let mut body_was_alt_charset = false;
+    if !body_dlp.blocked {
+        if let Some(utf16_decoded) = decode_utf16_for_dlp(raw_body_for_dlp, &headers) {
+            let utf16_dlp = dlp::scan_outbound_payload(&utf16_decoded);
+            if utf16_dlp.blocked {
+                body_dlp = utf16_dlp;
+                body_was_alt_charset = true;
+            }
+        }
+    }
 
     if meta_dlp.blocked {
         let rule_ids: Vec<&str> = meta_dlp.matches.iter().map(|m| m.rule_id.as_str()).collect();
@@ -959,6 +990,7 @@ async fn handle_buffered_http(
         && is_tls
         && !is_connect
         && body_is_valid_utf8
+        && !body_was_alt_charset
         && is_provider_oauth_token_refresh_body(
             &state.policy,
             &host,
@@ -971,11 +1003,11 @@ async fn handle_buffered_http(
     if body_dlp.blocked && !allow_provider_oauth_refresh {
         let rule_ids: Vec<&str> = body_dlp.matches.iter().map(|m| m.rule_id.as_str()).collect();
         if !is_connect && state.policy.is_dlp_redact_host(&host) {
-            // Never rewrite non-UTF-8 binary/multipart bodies via lossy UTF-8 conversion;
-            // fail closed with 403 so neither secrets leak nor binary payloads are corrupted.
-            if !body_is_valid_utf8 {
+            // Never rewrite non-UTF-8 / UTF-16 / binary bodies via lossy UTF-8 conversion;
+            // fail closed with 403 so neither secrets leak nor payloads are corrupted.
+            if !body_is_valid_utf8 || body_was_alt_charset {
                 let reason = format!(
-                    "pre-DNS DLP hard-blocked secret in non-UTF-8/binary body for LLM host ({})",
+                    "pre-DNS DLP hard-blocked secret in non-UTF-8/UTF-16 body for LLM host ({})",
                     rule_ids.join(", ")
                 );
                 let _ = state.record_event("dlp_block", &tool, &host, "deny", &reason, raw_body_for_dlp);
@@ -1015,7 +1047,7 @@ async fn handle_buffered_http(
         }
     }
 
-    // 2. Per-tool L7 host/method/path policy check
+    // 2. Per-tool L7 host/port/method/path policy check
     let has_ca = state.ephemeral_ca.is_some()
         || state.ca_paths.as_ref().is_some_and(|c| c.exists());
     let mut connect_will_mitm = false;
@@ -1035,21 +1067,30 @@ async fn handle_buffered_http(
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", reason).await;
             }
-            if let Err(reason) = state.policy.check_network_request(&tool, &host, "POST", "/") {
+            if let Err(reason) = state
+                .policy
+                .check_network_request_with_port(&tool, &host, port, "POST", "/")
+            {
                 let _ = state.record_event("connect_policy_block", &tool, &host, "deny", &reason, target.as_bytes());
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
             }
         } else {
             connect_will_mitm = true;
-            // Check host + tool only (allows POST-only rules); method/path enforced on decrypted inner request.
-            if let Err(reason) = state.policy.check_connect_host_and_tool(&tool, &host) {
+            // Check host + port + tool (allows POST-only rules); method/path enforced on decrypted inner request.
+            if let Err(reason) = state
+                .policy
+                .check_connect_host_port_and_tool(&tool, &host, port)
+            {
                 let _ = state.record_event("policy_block", &tool, &host, "deny", &reason, target.as_bytes());
                 let mut inner = reader.into_inner();
                 return write_http_error(&mut inner, 403, "Forbidden", &reason).await;
             }
         }
-    } else if let Err(reason) = state.policy.check_network_request(&tool, &host, &method, &path) {
+    } else if let Err(reason) = state
+        .policy
+        .check_network_request_with_port(&tool, &host, port, &method, &path)
+    {
         let _ = state.record_event(
             "policy_block",
             &tool,
@@ -1738,7 +1779,11 @@ fn is_provider_bound_auth_header(
 
     let rep = dlp::scan_outbound_payload(header_value);
     if !rep.blocked {
-        return true;
+        // Do NOT exempt unrecognized tokens from metadata DLP scanning (defeats split-chunk
+        // smuggling across Authorization + other headers); only recognized provider credentials
+        // (below) or Faraday phantom placeholders are exempted.
+        let tok = parts.last().copied().unwrap_or("");
+        return tok.starts_with("faraday_phantom_") || tok.starts_with("FARADAY_PHANTOM_");
     }
     let is_github_basic = matches!(family, ProviderFamily::GitHub)
         && header_value.trim_start().to_ascii_lowercase().starts_with("basic ");
@@ -2051,6 +2096,74 @@ async fn write_http_error<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+/// Decode UTF-16 LE/BE request bodies (via BOM, `Content-Type: ...; charset=utf-16*`,
+/// or NUL-interleaved ASCII heuristic) so secrets encoded in UTF-16 cannot evade UTF-8 DLP.
+fn decode_utf16_for_dlp(bytes: &[u8], headers: &[(String, String)]) -> Option<String> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let ct_utf16 = headers.iter().find_map(|(k, v)| {
+        if !k.eq_ignore_ascii_case("content-type") {
+            return None;
+        }
+        let lc = v.to_ascii_lowercase();
+        if lc.contains("utf-16le") || lc.contains("utf16le") {
+            Some("le")
+        } else if lc.contains("utf-16be") || lc.contains("utf16be") {
+            Some("be")
+        } else if lc.contains("utf-16") || lc.contains("utf16") {
+            Some("auto")
+        } else {
+            None
+        }
+    });
+
+    let (is_le, slice) = if bytes.starts_with(&[0xFF, 0xFE]) {
+        (true, &bytes[2..])
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (false, &bytes[2..])
+    } else if let Some(kind) = ct_utf16 {
+        (kind != "be", bytes)
+    } else if bytes.len() >= 16 && bytes.len().is_multiple_of(2) {
+        // Heuristic for BOM-less UTF-16 ASCII: high fraction of NUL bytes strictly on odd (LE) or even (BE) indices
+        let sample = &bytes[..bytes.len().min(256)];
+        let pairs = sample.len() / 2;
+        let mut even_nul = 0usize;
+        let mut odd_nul = 0usize;
+        for chunk in sample.as_chunks::<2>().0 {
+            if chunk[0] == 0 && (0x20..=0x7E).contains(&chunk[1]) {
+                even_nul += 1;
+            }
+            if chunk[1] == 0 && (0x20..=0x7E).contains(&chunk[0]) {
+                odd_nul += 1;
+            }
+        }
+        if odd_nul * 2 >= pairs {
+            (true, bytes)
+        } else if even_nul * 2 >= pairs {
+            (false, bytes)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let units: Vec<u16> = slice
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| {
+            if is_le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2131,6 +2244,7 @@ mod tests {
         let mut st_meta = (*state).clone();
         st_meta.policy.network.rules.push(faraday_core::NetworkRule {
             host: "169.254.169.254".to_string(),
+            ports: vec![],
             tools: vec![],
             methods: vec!["GET".to_string()],
             write_paths_allow: vec![],
@@ -2235,6 +2349,7 @@ mod tests {
         let mut st_reb = (*state).clone();
         st_reb.policy.network.rules.push(faraday_core::NetworkRule {
             host: "rebind.test".to_string(),
+            ports: vec![],
             tools: vec![],
             methods: vec!["GET".to_string()],
             write_paths_allow: vec![],
@@ -2315,7 +2430,8 @@ mod tests {
         let _ = s_bud.read_to_string(&mut out_bud).await;
         assert!(out_bud.starts_with("HTTP/1.1 429"), "got {out_bud}");
 
-        let rep = verify_receipt_file(&state.receipt_log, None).unwrap();
+        let pub_hex = hex::encode(state.signing_key.verifying_key().to_bytes());
+        let rep = verify_receipt_file(&state.receipt_log, Some(&pub_hex)).unwrap();
         assert!(rep.total_receipts >= 3);
         assert_eq!(rep.invalid_receipts, 0);
         handle.abort();
@@ -2365,6 +2481,7 @@ mod tests {
         // handshake + decrypted DLP block by connecting directly via UDS `handle_buffered_http`
         // with `upstream_tls = Some(("api.github.com", up_addr.port()))` and `pre_validated_addr = Some(up_addr)`.
         let mut st = (*test_state(dir.path())).clone();
+        st.policy.network.rules[0].ports = vec![443, up_addr.port()];
         st.ca_paths = Some(ca.clone());
         st.extra_upstream_ca_pem = Some(ca_pem.clone());
         let state = Arc::new(st);
@@ -2984,5 +3101,74 @@ network:
                 "case {case}: proxy task timed out or panicked on random stream: {join_res:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn blocks_utf16_body_dlp_and_enforces_rule_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = Policy::default();
+        policy.network.allow_private_hosts.push("localhost".to_string());
+        policy.network.rules.push(faraday_core::NetworkRule {
+            host: "localhost".to_string(),
+            ports: vec![11434],
+            tools: vec![],
+            methods: vec!["GET".to_string(), "POST".to_string()],
+            write_paths_allow: vec![],
+        });
+        assert!(policy.check_network_request_with_port("curl", "localhost", 11434, "GET", "/").is_ok());
+        assert!(policy.check_network_request_with_port("curl", "localhost", 2375, "GET", "/").is_err());
+
+        // UTF-16 LE BOM-encoded AWS secret in HTTP body MUST be blocked by pre-DNS DLP!
+        let key = faraday_core::load_or_create_signing_key(dir.path()).unwrap();
+        let state = Arc::new(WireState {
+            session_id: "utf16-test".to_string(),
+            policy,
+            vault: PhantomVault::new(),
+            signing_key: key,
+            receipt_log: dir.path().join("r.jsonl"),
+            ocsf_log: dir.path().join("o.jsonl"),
+            bridge_hmac_key: vec![7u8; 32],
+            ca_paths: None,
+            ephemeral_ca: None,
+            extra_upstream_ca_pem: None,
+            allow_hostname_only_connect: false,
+            cost_per_request_usd: 0.0,
+            allow_unattributed_tcp: true,
+            required_proxy_auth: None,
+            dns_override: None,
+            spent_usd: Arc::new(Mutex::new(0.0)),
+            request_count: Arc::new(Mutex::new(0)),
+            tainted: Arc::new(Mutex::new(false)),
+            dns_lookups: Arc::new(Mutex::new(Vec::new())),
+        });
+        let mut utf16_body = vec![0xFFu8, 0xFE];
+        for ch in "secret=AKIAIOSFODNN7EXAMPLE".encode_utf16() {
+            utf16_body.extend_from_slice(&ch.to_le_bytes());
+        }
+        let (mut c, s) = tokio::io::duplex(16 * 1024);
+        let st = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            handle_buffered_http(
+                BufReader::new(Box::new(s) as Box<dyn AsyncRw>),
+                "curl".to_string(),
+                st,
+                false,
+                None,
+                None,
+                true,
+            )
+            .await
+        });
+        let hdr = format!(
+            "POST http://localhost:11434/api/chat HTTP/1.1\r\nHost: localhost:11434\r\nContent-Type: text/plain; charset=utf-16le\r\nContent-Length: {}\r\n\r\n",
+            utf16_body.len()
+        );
+        c.write_all(hdr.as_bytes()).await.unwrap();
+        c.write_all(&utf16_body).await.unwrap();
+        let _ = c.shutdown().await;
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp).await;
+        let _ = task.await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "expected 403 on UTF-16 body secret, got {resp}");
     }
 }

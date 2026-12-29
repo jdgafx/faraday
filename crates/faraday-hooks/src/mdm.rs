@@ -218,7 +218,7 @@ pub fn export_mdm_bundle(out_dir: &Path, policy: &Policy, faraday_bin: &Path) ->
                 "matcher": ".*",
                 "hooks": [{
                     "type": "command",
-                    "command": format!("{bin} hook post-tool --format agent-plugins"),
+                    "command": format!("{bin} hook post-tool --format claude"),
                     "timeoutMs": 2000,
                     "onFailure": "block"
                 }]
@@ -347,26 +347,11 @@ decision = "forbidden"
         &mut files,
     )?;
     let agy_hooks = json!({
-        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.json",
-        "version": "1.1.0",
+        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
         "hooks": {
             "PreToolUse": [{
-                "matcher": ".*",
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("{bin} hook pre-tool --format agy"),
-                    "timeoutMs": 2000,
-                    "onFailure": "block"
-                }]
-            }],
-            "PostToolUse": [{
-                "matcher": ".*",
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("{bin} hook post-tool --format agy"),
-                    "timeoutMs": 2000,
-                    "onFailure": "block"
-                }]
+                "command": bin,
+                "args": ["hook", "pre-tool", "--format", "agy"]
             }]
         }
     });
@@ -517,26 +502,11 @@ decision = "forbidden"
 
     // 9. Portable Agent Plugins 1.1.0
     let ap_hooks = json!({
-        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.json",
-        "version": "1.1.0",
+        "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
         "hooks": {
             "PreToolUse": [{
-                "matcher": ".*",
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("{bin} hook pre-tool --format agent-plugins"),
-                    "timeoutMs": 2000,
-                    "onFailure": "block"
-                }]
-            }],
-            "PostToolUse": [{
-                "matcher": ".*",
-                "hooks": [{
-                    "type": "command",
-                    "command": format!("{bin} hook post-tool --format agent-plugins"),
-                    "timeoutMs": 2000,
-                    "onFailure": "block"
-                }]
+                "command": bin,
+                "args": ["hook", "pre-tool", "--format", "agent-plugins"]
             }]
         }
     });
@@ -617,7 +587,9 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
     let agy_ctr: Value = serde_json::from_str(&fs::read_to_string(out_dir.join("antigravity/container-override.json"))?)
         .map_err(|e| FaradayError::fail_closed(format!("invalid agy container override JSON: {e}")))?;
     if agy["enableTerminalSandbox"] != true
-        || agy_hooks["version"] != "1.1.0"
+        || agy_hooks["$schema"] != "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
+        || agy_hooks.get("version").is_some()
+        || !agy_hooks["hooks"]["PreToolUse"][0]["args"].is_array()
         || agy_ctr["enableTerminalSandbox"] != false
     {
         return Err(FaradayError::fail_closed("Antigravity MDM bundle incomplete"));
@@ -690,7 +662,10 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
         &fs::read_to_string(out_dir.join("agent-plugins-1.1.0/hooks.json"))?,
     )
     .map_err(|e| FaradayError::fail_closed(format!("invalid agent-plugins JSON: {e}")))?;
-    if ap["version"] != "1.1.0" || ap["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] != "block" {
+    if ap["$schema"] != "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
+        || ap.get("version").is_some()
+        || !ap["hooks"]["PreToolUse"][0]["args"].is_array()
+    {
         return Err(FaradayError::fail_closed("Agent Plugins 1.1.0 hooks.json incomplete"));
     }
 

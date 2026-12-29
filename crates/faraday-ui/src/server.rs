@@ -15,8 +15,8 @@ use faraday_wire::{init_local_ca, tls_inspection_status};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Frame, Incoming};
 use hyper::header::{
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, REFERRER_POLICY,
-    SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -78,22 +78,6 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn has_valid_cookie_token(req: &Request<Incoming>, expected: &str) -> bool {
-    let mut matched = false;
-    for hdr in req.headers().get_all(COOKIE) {
-        let Ok(s) = hdr.to_str() else { continue };
-        for part in s.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix("faraday_ui_token=") {
-                if ct_eq(val.trim().as_bytes(), expected.as_bytes()) {
-                    matched = true;
-                }
-            }
-        }
-    }
-    matched
-}
-
 fn has_valid_session_token(req: &Request<Incoming>, expected: &str) -> bool {
     if let Some(hdr) = req.headers().get("x-faraday-token") {
         if let Ok(val) = hdr.to_str() {
@@ -102,7 +86,7 @@ fn has_valid_session_token(req: &Request<Incoming>, expected: &str) -> bool {
             }
         }
     }
-    has_valid_cookie_token(req, expected)
+    false
 }
 
 fn is_json_content_type(req: &Request<Incoming>) -> bool {
@@ -306,18 +290,11 @@ async fn route_request(req: Request<Incoming>, state: Arc<UiState>) -> Response<
         (Method::GET, "/") | (Method::GET, "/index.html") => {
             if let Some(tok) = query_token(query.as_deref()) {
                 if ct_eq(tok.as_bytes(), state.session_token.as_bytes()) {
-                    let cookie = format!(
-                        "faraday_ui_token={}; HttpOnly; SameSite=Strict; Path=/",
-                        state.session_token
-                    );
-                    let resp = Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, "/")
-                        .header(SET_COOKIE, cookie)
-                        .header("cache-control", "no-store")
-                        .body(full_body(Bytes::new()))
-                        .unwrap();
-                    return with_security_headers(resp);
+                    // Never issue a port-unscoped localhost Cookie (which browsers share across
+                    // sibling `127.0.0.1:<other-port>` servers). Serve the console HTML directly
+                    // so JS stores the token in origin-scoped `sessionStorage`, strips `?token=`
+                    // via `history.replaceState`, and sends `X-Faraday-Token` on every API call.
+                    return html_response(INDEX_HTML);
                 }
                 return json_response(
                     StatusCode::FORBIDDEN,
@@ -1108,23 +1085,34 @@ mod tests {
         .await;
         assert!(bad_ct.starts_with("HTTP/1.1 415"), "got {bad_ct}");
 
-        // 5d. Token URL exchange issues HttpOnly; SameSite=Strict cookie & 302 redirects to /
+        // 5d. Token URL serves console HTML WITHOUT issuing a port-unscoped localhost Cookie
         let tok_login = http_raw(
             addr,
             &format!("GET /?token={token} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
         )
         .await;
-        assert!(tok_login.starts_with("HTTP/1.1 302"), "got {tok_login}");
+        assert!(tok_login.starts_with("HTTP/1.1 200 OK"), "got {tok_login}");
         assert!(
-            tok_login.to_ascii_lowercase().contains("httponly; samesite=strict"),
-            "missing hardened Set-Cookie: {tok_login}"
+            !tok_login.to_ascii_lowercase().contains("set-cookie:"),
+            "must NOT set port-unscoped localhost cookie: {tok_login}"
         );
 
-        // 6. Legitimate hook test (with HttpOnly cookie) blocks git reset --hard and returns adapter JSON
-        let ok_hook = http_raw(
+        // 5e. Cookie-only auth is rejected (401) — header-only X-Faraday-Token required
+        let cookie_only = http_raw(
             addr,
             &format!(
                 "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nCookie: faraday_ui_token={token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(cookie_only.starts_with("HTTP/1.1 401"), "got {cookie_only}");
+
+        // 6. Legitimate hook test (with X-Faraday-Token header) blocks git reset --hard and returns adapter JSON
+        let ok_hook = http_raw(
+            addr,
+            &format!(
+                "POST /api/hook/test HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nX-Faraday-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -1170,7 +1158,7 @@ mod tests {
         assert!(no_host.starts_with("HTTP/1.1 403"), "got {no_host}");
 
         // 11. Setup status returns all 11 agent slots when authenticated
-        let st = http_raw(addr, &format!("GET /api/setup/status HTTP/1.1\r\nHost: {host}\r\nCookie: faraday_ui_token={token}\r\nConnection: close\r\n\r\n")).await;
+        let st = http_raw(addr, &format!("GET /api/setup/status HTTP/1.1\r\nHost: {host}\r\nX-Faraday-Token: {token}\r\nConnection: close\r\n\r\n")).await;
         assert!(st.starts_with("HTTP/1.1 200 OK"), "got {st}");
         assert!(st.contains("\"claude\"") && st.contains("\"agy\"") && st.contains("\"aider\""));
 

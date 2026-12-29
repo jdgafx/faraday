@@ -979,10 +979,26 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+  const TOKEN_KEY = 'faraday_ui_token';
+  (function captureUrlToken() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const t = (params.get('token') || '').trim();
+      if (t) {
+        sessionStorage.setItem(TOKEN_KEY, t);
+        window.history.replaceState(null, '', window.location.pathname || '/');
+      }
+    } catch {}
+  })();
+
+  function getSessionToken() {
+    try { return (sessionStorage.getItem(TOKEN_KEY) || '').trim(); } catch { return ''; }
+  }
+
   function showAuthRequired(msg) {
     state.authenticated = false;
     if (state.es) {
-      try { state.es.close(); } catch {}
+      try { state.es.abort(); } catch {}
       state.es = null;
     }
     $('app-shell').style.display = 'none';
@@ -1000,7 +1016,10 @@
   }
 
   async function apiFetch(url, opts = {}) {
-    const res = await fetch(url, { credentials: 'same-origin', ...opts });
+    const headers = new Headers(opts.headers || {});
+    const tok = getSessionToken();
+    if (tok) headers.set('X-Faraday-Token', tok);
+    const res = await fetch(url, { credentials: 'omit', ...opts, headers });
     if (res.status === 401) {
       showAuthRequired();
       return { res, data: null, unauthorized: true };
@@ -1012,30 +1031,54 @@
 
   function connectSse() {
     if (state.es || !state.authenticated) return;
-    const es = new EventSource('/api/stream');
-    state.es = es;
-    es.onopen = () => {
-      $('sse-pill').className = 'status-pill ok';
-      $('sse-pill').innerHTML = '<span class="dot"></span>SSE LIVE';
-    };
-    es.addEventListener('telemetry', (e) => {
+    const tok = getSessionToken();
+    if (!tok) return;
+    const ctrl = new AbortController();
+    state.es = ctrl;
+    (async () => {
       try {
-        const payload = JSON.parse(e.data);
+        const res = await fetch('/api/stream', {
+          credentials: 'omit',
+          headers: { 'X-Faraday-Token': tok, 'Accept': 'text/event-stream' },
+          signal: ctrl.signal
+        });
+        if (!res.ok || !res.body) {
+          if (res.status === 401) showAuthRequired();
+          return;
+        }
         $('sse-pill').className = 'status-pill ok';
         $('sse-pill').innerHTML = '<span class="dot"></span>SSE LIVE';
-        renderTelemetry(payload.telemetry);
-      } catch {}
-    });
-    es.onerror = () => {
-      if (!state.authenticated) {
-        try { es.close(); } catch {}
-        state.es = null;
-        return;
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLines = frame.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim());
+            if (!dataLines.length) continue;
+            try {
+              const payload = JSON.parse(dataLines.join('\n'));
+              if (payload && payload.telemetry) {
+                $('sse-pill').className = 'status-pill ok';
+                $('sse-pill').innerHTML = '<span class="dot"></span>SSE LIVE';
+                renderTelemetry(payload.telemetry);
+              }
+            } catch {}
+          }
+        }
+      } catch {
+        if (state.authenticated) {
+          $('sse-pill').className = 'status-pill warn';
+          $('sse-pill').innerHTML = '<span class="dot"></span>SSE PAUSED';
+        }
+      } finally {
+        if (state.es === ctrl) state.es = null;
       }
-      $('sse-pill').className = 'status-pill warn';
-      $('sse-pill').innerHTML = '<span class="dot"></span>SSE PAUSED';
-      apiFetch('/api/overview').catch(() => {});
-    };
+    })();
   }
 
   $('btn-auth-submit').addEventListener('click', () => {
@@ -1044,7 +1087,8 @@
       $('auth-gate-err').innerHTML = '<div class="err-banner">Enter the session token printed by <code>faraday ui</code>.</div>';
       return;
     }
-    window.location.href = '/?token=' + encodeURIComponent(tok);
+    try { sessionStorage.setItem(TOKEN_KEY, tok); } catch {}
+    loadOverview();
   });
   $('auth-token-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') $('btn-auth-submit').click();

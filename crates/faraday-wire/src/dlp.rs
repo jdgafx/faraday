@@ -541,8 +541,9 @@ fn scan_single_pass(text: &str, pass_name: &str, out: &mut Vec<DlpMatch>) {
     }
 }
 
-/// Scan an outbound payload (URL, headers, query params, body) across raw, URL-decoded,
-/// Base64-decoded, hex-decoded, and split-chunk reassembled representations **before DNS resolution**.
+/// Scan an outbound payload (URL, headers, query params, body) across raw, bounded recursive
+/// URL-decoded, recursive Base64-decoded (depth <= 3), hex-decoded, and split-chunk reassembled
+/// representations **before DNS resolution**.
 pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
     let mut matches = Vec::new();
     scan_single_pass(raw_text, "raw", &mut matches);
@@ -552,24 +553,67 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
         scan_single_pass(&unescaped, "unicode-unescaped", &mut matches);
     }
 
-    let url_dec = url_decode_lossy(&unescaped);
-    if url_dec != unescaped {
-        scan_single_pass(&url_dec, "url-decoded", &mut matches);
+    // Bounded fixpoint URL-decoding (up to 3 rounds) to defeat `%25HH` / `%2525HH` double encoding
+    let mut url_dec = unescaped.clone();
+    for round in 1..=3 {
+        let next = url_decode_lossy(&url_dec);
+        if next == url_dec {
+            break;
+        }
+        url_dec = next;
+        let label = if round == 1 {
+            "url-decoded"
+        } else {
+            "url-decoded-nested"
+        };
+        scan_single_pass(&url_dec, label, &mut matches);
+        let next_unesc = unescape_json_and_hex_escapes(&url_dec);
+        if next_unesc != url_dec {
+            scan_single_pass(&next_unesc, "url+unicode-unescaped", &mut matches);
+            url_dec = next_unesc;
+        }
     }
 
-    let (b64_runs, b64_budget_exceeded) = extract_base64_decoded_checked(&url_dec);
-    for b64 in b64_runs {
-        scan_single_pass(&b64, "base64-decoded", &mut matches);
-        let b64_dechunk = dechunk_reassemble(&b64);
-        if b64_dechunk != b64 {
-            scan_single_pass(&b64_dechunk, "base64+dechunk", &mut matches);
+    // Bounded recursive Base64 extraction (depth <= 3) to defeat `base64(base64(secret))`
+    let mut b64_frontier: Vec<String> = vec![url_dec.clone()];
+    let mut any_b64_budget_exceeded = false;
+    for depth in 1..=3 {
+        let mut next_frontier = Vec::new();
+        for candidate in &b64_frontier {
+            let (b64_runs, b64_budget_exceeded) = extract_base64_decoded_checked(candidate);
+            if b64_budget_exceeded {
+                any_b64_budget_exceeded = true;
+            }
+            for b64 in b64_runs {
+                let pass_name = if depth == 1 {
+                    "base64-decoded"
+                } else {
+                    "base64-decoded-nested"
+                };
+                scan_single_pass(&b64, pass_name, &mut matches);
+                let b64_url = url_decode_lossy(&b64);
+                if b64_url != b64 {
+                    scan_single_pass(&b64_url, "base64+url-decoded", &mut matches);
+                }
+                let b64_dechunk = dechunk_reassemble(&b64);
+                if b64_dechunk != b64 {
+                    scan_single_pass(&b64_dechunk, "base64+dechunk", &mut matches);
+                }
+                let b64_sep = dechunk_reassemble_separators(&b64, true);
+                if b64_sep != b64 && b64_sep != b64_dechunk {
+                    scan_single_pass(&b64_sep, "base64+dechunk-sep", &mut matches);
+                }
+                if depth < 3 && next_frontier.len() < 16 {
+                    next_frontier.push(b64);
+                }
+            }
         }
-        let b64_sep = dechunk_reassemble_separators(&b64, true);
-        if b64_sep != b64 && b64_sep != b64_dechunk {
-            scan_single_pass(&b64_sep, "base64+dechunk-sep", &mut matches);
+        if next_frontier.is_empty() {
+            break;
         }
+        b64_frontier = next_frontier;
     }
-    if b64_budget_exceeded && matches.is_empty() {
+    if any_b64_budget_exceeded && matches.is_empty() {
         matches.push(DlpMatch {
             rule_id: "dlp_oversized_base64_payload".to_string(),
             category: "dlp_budget".to_string(),
@@ -585,7 +629,10 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
     let dechunked = dechunk_reassemble(&url_dec);
     if dechunked != url_dec && dechunked != raw_text {
         scan_single_pass(&dechunked, "split-chunk", &mut matches);
-        // Check if dechunked text reveals a base64-encoded secret!
+        // Check if dechunked text reveals a hex-encoded or base64-encoded secret!
+        for hx in extract_hex_decoded(&dechunked) {
+            scan_single_pass(&hx, "split-chunk+hex", &mut matches);
+        }
         let (dechunk_b64, dechunk_b64_exceeded) = extract_base64_decoded_checked(&dechunked);
         for b64 in dechunk_b64 {
             scan_single_pass(&b64, "dechunk+base64", &mut matches);
@@ -901,5 +948,16 @@ mod tests {
                 case % 4
             );
         }
+    }
+
+    #[test]
+    fn blocks_double_encoded_url_and_base64_secrets() {
+        use base64::Engine;
+        let canary = "AKIAIOSFODNN7EXAMPLE";
+        let dbl_url = format!("%2541{}", &canary[1..]);
+        assert!(scan_outbound_payload(&dbl_url).blocked, "double-URL-encoded secret must be blocked");
+        let b1 = base64::engine::general_purpose::STANDARD.encode(canary);
+        let b2 = base64::engine::general_purpose::STANDARD.encode(&b1);
+        assert!(scan_outbound_payload(&b2).blocked, "double-Base64 secret must be blocked");
     }
 }

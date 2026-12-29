@@ -184,14 +184,21 @@ pub fn append_receipt(path: &Path, receipt: &SignedReceipt) -> Result<()> {
     Ok(())
 }
 
-/// Verify a single receipt offline, optionally pinning an expected public key hex.
+/// Verify a single receipt offline against a required pinned Ed25519 public key hex.
+/// Passing `None` or an empty pin fails closed so attacker-forged self-signed logs can never verify.
 pub fn verify_receipt(receipt: &SignedReceipt, expected_pubkey_hex: Option<&str>) -> Result<()> {
-    if let Some(expected) = expected_pubkey_hex {
-        if !receipt.pubkey_hex.eq_ignore_ascii_case(expected.trim()) {
-            return Err(FaradayError::Crypto(
-                "receipt public key does not match pinned key".to_string(),
-            ));
-        }
+    let expected = expected_pubkey_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            FaradayError::fail_closed(
+                "receipt verification requires a pinned Ed25519 public key (pass --pubkey or ensure $FARADAY_HOME/keys/signing.pub exists)",
+            )
+        })?;
+    if !receipt.pubkey_hex.eq_ignore_ascii_case(expected) {
+        return Err(FaradayError::Crypto(
+            "receipt public key does not match pinned key".to_string(),
+        ));
     }
     let pub_raw = hex::decode(&receipt.pubkey_hex)
         .map_err(|e| FaradayError::Crypto(format!("invalid pubkey hex: {e}")))?;
@@ -224,11 +231,20 @@ pub fn verify_receipt(receipt: &SignedReceipt, expected_pubkey_hex: Option<&str>
         .map_err(|e| FaradayError::Crypto(format!("Ed25519 signature verification failed: {e}")))
 }
 
-/// Verify every receipt line in a JSONL audit log offline.
+/// Verify every receipt line in a JSONL audit log offline against a required pinned Ed25519 key.
 pub fn verify_receipt_file(path: &Path, expected_pubkey_hex: Option<&str>) -> Result<VerificationReport> {
+    let pinned = expected_pubkey_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            FaradayError::fail_closed(
+                "verify_receipt_file refuses unpinned verification (pass --pubkey or ensure $FARADAY_HOME/keys/signing.pub exists)",
+            )
+        })?;
     let raw = fs::read_to_string(path).map_err(|e| {
         FaradayError::fail_closed(format!("failed to read receipt log '{}': {e}", path.display()))
     })?;
+    let expected_pubkey_hex = Some(pinned);
     let mut total = 0usize;
     let mut valid = 0usize;
     let mut invalid = 0usize;
@@ -348,32 +364,39 @@ mod tests {
             b"{\"tools\":[]}",
         )
         .unwrap();
-        assert!(verify_receipt(&receipt, Some(&receipt.pubkey_hex)).is_ok());
+        let pub_hex = hex::encode(key.verifying_key().to_bytes());
+        assert!(verify_receipt(&receipt, Some(&pub_hex)).is_ok());
+        // Unpinned verification MUST fail closed so self-signed forged logs cannot pass!
+        assert!(verify_receipt(&receipt, None).is_err());
 
         let mut tampered = receipt.clone();
         tampered.decision = "allow".to_string();
-        assert!(verify_receipt(&tampered, None).is_err());
+        assert!(verify_receipt(&tampered, Some(&pub_hex)).is_err());
 
         let log_path = dir.path().join("receipts.jsonl");
         append_receipt(&log_path, &receipt).unwrap();
-        let rep = verify_receipt_file(&log_path, None).unwrap();
+        assert!(verify_receipt_file(&log_path, None).is_err());
+        let rep = verify_receipt_file(&log_path, Some(&pub_hex)).unwrap();
         assert_eq!(rep.total_receipts, 1);
         assert_eq!(rep.valid_receipts, 1);
         assert_eq!(rep.invalid_receipts, 0);
 
         append_receipt(&log_path, &tampered).unwrap();
-        let rep2 = verify_receipt_file(&log_path, None).unwrap();
+        let rep2 = verify_receipt_file(&log_path, Some(&pub_hex)).unwrap();
         assert_eq!(rep2.invalid_receipts, 1);
 
+        // Attacker self-signed receipt log must fail against pinned key
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_key = load_or_create_signing_key(other_dir.path()).unwrap();
+        let forged = sign_receipt(&other_key, "s", "allow", "curl", "x", "allow", "ok", b"").unwrap();
+        assert!(verify_receipt(&forged, Some(&pub_hex)).is_err());
+
         // Signed test-delete approval token roundtrip & forgery resistance
-        let pub_hex = hex::encode(key.verifying_key().to_bytes());
         let diff_sha = sha256_hex(b"sample diff");
         let tok = sign_test_delete_approval(&key, &diff_sha, 300);
         assert!(verify_test_delete_approval(&tok, &diff_sha, &pub_hex));
         assert!(!verify_test_delete_approval("FARADAY-ALLOW-TEST-DELETE", &diff_sha, &pub_hex));
         assert!(!verify_test_delete_approval(&tok, &sha256_hex(b"other diff"), &pub_hex));
-        let other_dir = tempfile::tempdir().unwrap();
-        let other_key = load_or_create_signing_key(other_dir.path()).unwrap();
         let other_pub = hex::encode(other_key.verifying_key().to_bytes());
         assert!(!verify_test_delete_approval(&tok, &diff_sha, &other_pub));
     }

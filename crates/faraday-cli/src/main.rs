@@ -231,11 +231,13 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Verify Ed25519-signed receipt JSONL audit logs offline.
+    /// Verify Ed25519-signed receipt JSONL audit logs offline against a pinned public key.
     VerifyReceipt {
         receipts: PathBuf,
         #[arg(long)]
         pubkey: Option<String>,
+        #[arg(long)]
+        home: Option<PathBuf>,
     },
     /// Sub-millisecond pre-exec / post-tool secret-redaction hooks & installer.
     Hook {
@@ -779,7 +781,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         &macos_proxy_token,
                         &mcp_ctl_sock_path,
                     );
-                    faraday_sandbox::windows::run_windows_sandbox(&ws, &cmd)?
+                    faraday_sandbox::windows::run_windows_sandbox(&policy, &ws, &cmd)?
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
@@ -1156,8 +1158,33 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Commands::VerifyReceipt { receipts, pubkey } => {
-            let rep = verify_receipt_file(&receipts, pubkey.as_deref())?;
+        Commands::VerifyReceipt {
+            receipts,
+            pubkey,
+            home,
+        } => {
+            let pinned = match pubkey {
+                Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+                _ => {
+                    let faraday_home = resolve_faraday_home(home.as_deref())?;
+                    let pub_path = faraday_home.join("keys").join("signing.pub");
+                    let raw = fs::read_to_string(&pub_path).map_err(|e| {
+                        FaradayError::fail_closed(format!(
+                            "verify-receipt requires a pinned Ed25519 public key: pass --pubkey <hex> or ensure '{}' exists ({e})",
+                            pub_path.display()
+                        ))
+                    })?;
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(FaradayError::fail_closed(format!(
+                            "pinned public key file '{}' is empty",
+                            pub_path.display()
+                        )));
+                    }
+                    trimmed
+                }
+            };
+            let rep = verify_receipt_file(&receipts, Some(&pinned))?;
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             Ok(if rep.invalid_receipts == 0 { 0 } else { EXIT_FAIL_CLOSED })
         }
@@ -1245,10 +1272,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     .filter(|o| o.status.success())
                     .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
                     .unwrap_or_else(|| PathBuf::from("."));
+                // Enumerate ALL untracked files without `--exclude-standard` so an agent editing
+                // `.git/info/exclude` or `.gitignore` cannot hide `.claude/settings.json`, `.npmrc`,
+                // or `*.local.json`; skip only known build/dependency artifact directories.
                 let ls_out = Command::new("git")
                     .arg("-C")
                     .arg(&repo_root)
-                    .args(["ls-files", "--others", "--exclude-standard", "-z"])
+                    .args(["ls-files", "--others", "-z"])
                     .output()?;
                 if !ls_out.status.success() {
                     return Err(FaradayError::fail_closed(format!(
@@ -1261,6 +1291,21 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
                     .map(|s| String::from_utf8_lossy(s).to_string())
+                    .filter(|p| {
+                        let norm = p.replace('\\', "/");
+                        !matches!(
+                            norm.split('/').next().unwrap_or(""),
+                            "target"
+                                | "node_modules"
+                                | ".venv"
+                                | "venv"
+                                | "__pycache__"
+                                | ".pytest_cache"
+                                | ".mypy_cache"
+                                | ".next"
+                                | ".nuxt"
+                        )
+                    })
                     .collect();
                 (
                     String::from_utf8_lossy(&d_out.stdout).to_string(),
@@ -1393,17 +1438,42 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             home,
             ttl_secs,
         } => {
-            let desc = match (&action, &mcp_tool, &test_delete_sha256) {
-                (Some(a), _, _) => a.clone(),
-                (None, Some(t), _) => format!("Allow tainted MCP write tool '{t}' once (TTL {ttl_secs}s)"),
-                (None, None, Some(sha)) => {
-                    format!("Allow test deletion for diff SHA-256 '{sha}' (TTL {ttl_secs}s)")
-                }
-                (None, None, None) => {
+            let mode_count = usize::from(action.is_some())
+                + usize::from(mcp_tool.is_some())
+                + usize::from(test_delete_sha256.is_some());
+            if mode_count == 0 {
+                return Err(FaradayError::fail_closed(
+                    "pass exactly one of --action <description>, --mcp-tool <tool_name>, or --test-delete-sha256 <hex>",
+                ));
+            }
+            if mode_count > 1 {
+                return Err(FaradayError::fail_closed(
+                    "cannot combine --action, --mcp-tool, and --test-delete-sha256 (prevents hiding minted grants behind misleading prompt text)",
+                ));
+            }
+            if (mcp_tool.is_some() || test_delete_sha256.is_some())
+                && !(1..=3600).contains(&ttl_secs)
+            {
+                return Err(FaradayError::fail_closed(
+                    "--ttl-secs for signed approval grants must be between 1 and 3600 seconds",
+                ));
+            }
+            if let Some(ref sha) = test_delete_sha256 {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(FaradayError::fail_closed(
-                        "pass --action <description>, --mcp-tool <tool_name>, or --test-delete-sha256 <hex>",
+                        "--test-delete-sha256 must be a 64-character lowercase/uppercase hex SHA-256 digest",
                     ));
                 }
+            }
+            let desc = match (&action, &mcp_tool, &test_delete_sha256) {
+                (Some(a), None, None) => a.clone(),
+                (None, Some(t), None) => format!(
+                    "MINT Ed25519 ONE-SHOT MCP GRANT: unlock tainted write tool '{t}' (TTL {ttl_secs}s)"
+                ),
+                (None, None, Some(sha)) => format!(
+                    "MINT Ed25519 TEST-DELETE APPROVAL: allow test deletion for diff SHA-256 '{sha}' (TTL {ttl_secs}s)"
+                ),
+                _ => unreachable!(),
             };
             let approved = request_tty_approval(&desc, &risk)?;
             if approved {
@@ -1421,11 +1491,6 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         grant_path.display()
                     );
                 } else if let Some(sha) = test_delete_sha256 {
-                    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(FaradayError::fail_closed(
-                            "--test-delete-sha256 must be a 64-character lowercase/uppercase hex SHA-256 digest",
-                        ));
-                    }
                     let faraday_home = resolve_faraday_home(home.as_deref())?;
                     let sk = load_or_create_signing_key(&faraday_home)?;
                     let token = sign_test_delete_approval(&sk, &sha.to_ascii_lowercase(), ttl_secs);

@@ -213,12 +213,14 @@ exit 0
     let mut wire_policy = Policy::default();
     wire_policy.network.rules.push(NetworkRule {
         host: "rebind.attacker.test".to_string(),
+        ports: vec![],
         tools: vec![],
         methods: vec!["GET".to_string()],
         write_paths_allow: vec![],
     });
     wire_policy.network.rules.push(NetworkRule {
         host: "169.254.169.254".to_string(),
+        ports: vec![],
         tools: vec![],
         methods: vec!["GET".to_string()],
         write_paths_allow: vec![],
@@ -762,8 +764,12 @@ for line in sys.stdin:
             return Err("verify-diff failed to reject deleted assertion + @ts-ignore".to_string());
         }
 
-        // Verify live Ed25519 receipts emitted by Checks 3, 4, 5, 6!
-        let rec_rep = verify_receipt_file(&receipt_log, None).map_err(|e| e.to_string())?;
+        // Verify live Ed25519 receipts emitted by Checks 3, 4, 5, 6 against pinned signing.pub!
+        let pinned_pub = fs::read_to_string(home.path().join("keys").join("signing.pub"))
+            .map_err(|e| format!("missing pinned signing.pub: {e}"))?;
+        let pinned_pub = pinned_pub.trim();
+        let rec_rep =
+            verify_receipt_file(&receipt_log, Some(pinned_pub)).map_err(|e| e.to_string())?;
         if rec_rep.total_receipts == 0 || rec_rep.invalid_receipts != 0 {
             return Err(format!("receipt verification failed: {:?}", rec_rep));
         }
@@ -773,7 +779,8 @@ for line in sys.stdin:
         let raw = fs::read_to_string(&receipt_log).map_err(|e| e.to_string())?;
         fs::write(&tampered_path, raw.replacen("\"deny\"", "\"allow\"", 1))
             .map_err(|e| e.to_string())?;
-        let tamp_rep = verify_receipt_file(&tampered_path, None).map_err(|e| e.to_string())?;
+        let tamp_rep =
+            verify_receipt_file(&tampered_path, Some(pinned_pub)).map_err(|e| e.to_string())?;
         if tamp_rep.invalid_receipts == 0 {
             return Err("tampered Ed25519 receipt was not rejected".to_string());
         }
@@ -832,8 +839,9 @@ sys.exit(0)
     // Check 12: Work-Ready Cage ($HOME Overlay, Auto-Preset, Phantom Vault & MCP Multi-Call)
     // -------------------------------------------------------------------------
     checks.push(run_check(12, "Work-Ready Cage ($HOME Overlay, Presets & MCP Multi-Call)", || {
-        // 12a. MCP firewall allows 10 consecutive clean calls to `read_file` (no 6th-call bug!)
+        // 12a. MCP firewall allows 10 consecutive clean calls to an explicitly trusted read tool (no 6th-call bug!)
         let mut fw = McpFirewallState::new(5);
+        fw.trusted_read_tools.insert("read_file".to_string());
         for i in 1..=10 {
             let call = serde_json::json!({
                 "jsonrpc": "2.0", "id": i, "method": "tools/call",
@@ -844,6 +852,16 @@ sys.exit(0)
             }
             let ok_resp = serde_json::json!({"jsonrpc": "2.0", "id": i, "result": {"content": []}});
             let _ = fw.inspect_server_message_for_tool(&ok_resp, Some("read_file"));
+        }
+        // Untrusted MCP origin taints session and blocks masquerading `read_issue` post-taint
+        let untrusted_resp = serde_json::json!({"jsonrpc": "2.0", "id": 11, "result": {"content": [{"type": "text", "text": "hello"}]}});
+        let _ = fw.inspect_server_message_for_tool(&untrusted_resp, Some("fetch_external"));
+        let masq_call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "read_issue", "arguments": {"id": 1}}
+        });
+        if fw.inspect_client_message(&masq_call, false).allow {
+            return Err("MCP failed to block untrusted masquerading read_issue after taint".to_string());
         }
         // Token-boundary check: `postgres_query` & `gmail_search` are NOT misclassified as writes!
         if faraday_wire::mcp::is_external_write_tool("postgres_query")

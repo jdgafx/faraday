@@ -176,10 +176,14 @@ pub fn probe_windows_environment() -> BackendProbe {
     }
 }
 
-/// Execute `command` on Windows by delegating to the strongest available isolation backend
-/// (`WSL2`, `OpenShell MXC`, `Docker sbx >= v0.55.0`), failing closed (exit 103) if none exist.
+/// Execute `command` on Windows by delegating to a backend that can enforce `policy`.
+/// Full `faraday.yaml` enforcement (workspace secret masks, read-only subpaths, and wire firewall)
+/// is delegated to WSL2 running Linux `faraday run`. OpenShell/Docker `sbx` cannot apply Faraday's
+/// intra-repo masks or wire policy on their own and therefore fail closed unless policy has no
+/// workspace/network restrictions.
 #[cfg(target_os = "windows")]
 pub fn run_windows_sandbox(
+    policy: &faraday_core::Policy,
     workspace_root: &std::path::Path,
     command: &[String],
 ) -> Result<i32> {
@@ -188,25 +192,39 @@ pub fn run_windows_sandbox(
     }
     let probe = probe_windows_environment();
     let backend = select_windows_backend(&probe)?;
+    let requires_full_policy = !policy.workspace.deny_read_write.is_empty()
+        || !policy.workspace.read_only_subpaths.is_empty()
+        || !policy.network.rules.is_empty();
     let mut cmd = match backend {
         WindowsBackend::Wsl2 => {
             let mut c = Command::new("wsl.exe");
-            c.arg("--cd").arg(workspace_root).arg("--").arg("faraday").arg("run").arg("--").args(command);
+            c.arg("--cd")
+                .arg(workspace_root)
+                .arg("--")
+                .arg("faraday")
+                .arg("run")
+                .arg("--")
+                .args(command);
             c
         }
-        WindowsBackend::OpenShellMxc => {
-            let mut c = Command::new("openshell.exe");
-            c.arg("run").arg("--workdir").arg(workspace_root).arg("--").args(command);
-            c
-        }
-        WindowsBackend::DockerSbx => {
-            let mut c = Command::new("sbx.exe");
+        WindowsBackend::OpenShellMxc | WindowsBackend::DockerSbx => {
+            if requires_full_policy {
+                return Err(FaradayError::fail_closed(format!(
+                    "Windows backend {backend:?} cannot enforce faraday.yaml secret masks, read_only_subpaths, or wire firewall rules; install WSL2 with Linux `faraday` for fail-closed policy enforcement"
+                )));
+            }
+            let bin = match backend {
+                WindowsBackend::OpenShellMxc => "openshell.exe",
+                WindowsBackend::DockerSbx => "sbx.exe",
+                _ => unreachable!(),
+            };
+            let mut c = Command::new(bin);
             c.arg("run").arg("--workdir").arg(workspace_root).arg("--").args(command);
             c
         }
         WindowsBackend::HyperVWindowsSandbox => {
             return Err(FaradayError::fail_closed(
-                "Hyper-V Windows Sandbox requires an interactive .wsb session; install WSL2 or Docker sbx >= v0.55.0 for headless CLI delegation",
+                "Hyper-V Windows Sandbox requires an interactive .wsb session; install WSL2 with Linux `faraday` for headless policy-enforced CLI delegation",
             ));
         }
     };

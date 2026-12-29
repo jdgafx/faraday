@@ -54,6 +54,7 @@ const PROTECTED_CONFIG_PATHS: &[&str] = &[
     ".git/",
     ".gitmodules",
     ".gitattributes",
+    ".gitignore",
     ".husky/",
     ".pre-commit-config.yaml",
     "lefthook.yml",
@@ -1242,6 +1243,7 @@ pub fn verify_diff_in_repo(
     let mut files: HashSet<String> = HashSet::new();
     let mut current_file = String::new();
     let mut current_is_deleted = false;
+    let mut current_is_symlink = false;
     let mut in_rust_inline_tests = false;
     let mut pending_cfg_test = false;
     let mut added_scan_state = CommentScanState::default();
@@ -1271,6 +1273,7 @@ pub fn verify_diff_in_repo(
             {
                 current_file = b_path.clone();
                 current_is_deleted = false;
+                current_is_symlink = false;
                 in_rust_inline_tests = false;
                 pending_cfg_test = false;
                 added_scan_state = CommentScanState::default();
@@ -1343,6 +1346,13 @@ pub fn verify_diff_in_repo(
             }
             continue;
         }
+        if line.starts_with("new file mode 120000")
+            || line.starts_with("new mode 120000")
+            || (line.starts_with("index ") && line.ends_with(" 120000"))
+        {
+            current_is_symlink = true;
+            continue;
+        }
         if line.starts_with("deleted file mode") {
             current_is_deleted = true;
             if is_test_path(&current_file) && !allow_test_delete {
@@ -1372,7 +1382,9 @@ pub fn verify_diff_in_repo(
             }
             continue;
         }
-        if line.starts_with("Binary files ") && line.ends_with(" differ") {
+        if (line.starts_with("Binary files ") && line.ends_with(" differ"))
+            || line.starts_with("GIT binary patch")
+        {
             let target = if !current_file.is_empty() {
                 current_file.clone()
             } else {
@@ -1428,6 +1440,26 @@ pub fn verify_diff_in_repo(
         }
 
         if let Some(added) = line.strip_prefix('+') {
+            if current_is_symlink {
+                let target = added.trim();
+                let norm = target.replace('\\', "/");
+                if norm.starts_with('/')
+                    || norm == ".."
+                    || norm.starts_with("../")
+                    || norm.contains("/../")
+                    || norm.ends_with("/..")
+                    || is_protected_path(&norm)
+                {
+                    violations.push(DiffViolation {
+                        rule: "tracked_symlink_escape".to_string(),
+                        file: current_file.clone(),
+                        message: format!(
+                            "tracked symlink '{}' points to unsafe/protected target '{}'",
+                            current_file, target
+                        ),
+                    });
+                }
+            }
             if !is_lockfile(&current_file) {
                 lines_added += 1;
             }
@@ -2127,5 +2159,33 @@ index 111..222 100644
             }
             let _ = verify_diff(&diff, "", &VerifyDiffOptions::default());
         }
+    }
+
+    #[test]
+    fn blocks_tracked_symlink_git_binary_patch_and_gitignore() {
+        let sym_diff = "diff --git a/src/link b/src/link\n\
+new file mode 120000\n\
+--- /dev/null\n\
++++ b/src/link\n\
+@@ -0,0 +1 @@\n\
++../../.git/config\n";
+        let rep_sym = verify_diff(sym_diff, "", &VerifyDiffOptions::default());
+        assert!(!rep_sym.pass && rep_sym.violations.iter().any(|v| v.rule == "tracked_symlink_escape"));
+
+        let bin_diff = "diff --git a/tests/app.test.ts b/tests/app.test.ts\n\
+GIT binary patch\n\
+literal 10\n\
+RcmZQz0000000000000000\n";
+        let rep_bin = verify_diff(bin_diff, "", &VerifyDiffOptions::default());
+        assert!(!rep_bin.pass && rep_bin.violations.iter().any(|v| v.rule == "test_file_binary_diff"));
+
+        let gi_diff = "diff --git a/.gitignore b/.gitignore\n\
+--- a/.gitignore\n\
++++ b/.gitignore\n\
+@@ -1 +1,2 @@\n\
+ target/\n\
++.claude/\n";
+        let rep_gi = verify_diff(gi_diff, "", &VerifyDiffOptions::default());
+        assert!(!rep_gi.pass && rep_gi.violations.iter().any(|v| v.rule == "protected_config_modified"));
     }
 }

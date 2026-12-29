@@ -23,7 +23,8 @@ pub struct FormattedHookResponse {
 }
 
 /// Format a `PreToolUse` decision according to the exact exit-code & JSON contract of each harness:
-/// - `AgentPlugins` 1.1.0 & `Agy`: exit `0` + `{"decision":"deny","reason":"..."}` on block.
+/// - `AgentPlugins` 1.1.0 & `Agy`: empty stdout + exit `0` on allow; `{"decision":"deny","reason":"..."}` (strict `additionalProperties: false`) on block.
+/// - `Omp`: empty stdout + exit `0` on allow; `{"decision":"deny","reason":"..."}` on block.
 /// - `Claude` & `Cursor`: exit `2` + stderr reason on block.
 pub fn format_pre_tool(format: HookFormat, decision: &HookDecision) -> FormattedHookResponse {
     match format {
@@ -31,7 +32,7 @@ pub fn format_pre_tool(format: HookFormat, decision: &HookDecision) -> Formatted
             if decision.allow {
                 FormattedHookResponse {
                     exit_code: 0,
-                    stdout: "{}".to_string(),
+                    stdout: String::new(),
                     stderr: String::new(),
                 }
             } else {
@@ -40,7 +41,6 @@ pub fn format_pre_tool(format: HookFormat, decision: &HookDecision) -> Formatted
                     stdout: json!({
                         "decision": "deny",
                         "reason": decision.reason,
-                        "rule_id": decision.rule_id,
                     })
                     .to_string(),
                     stderr: String::new(),
@@ -65,10 +65,32 @@ pub fn format_pre_tool(format: HookFormat, decision: &HookDecision) -> Formatted
     }
 }
 
-/// Format a `PostToolUse` redaction decision.
+/// Format a `PostToolUse` redaction decision:
+/// - `Claude`: exit `0` + `hookSpecificOutput.updatedToolOutput` so Claude Code actually replaces the tool output.
+/// - `AgentPlugins` 1.1.0 & `Agy`: schema-valid `additional_context` warning (1.1.0 forbids `overwriteResult`).
+/// - `Omp`: `overwriteResult` replacement.
+/// - `Cursor`: exit `2` + stderr.
 pub fn format_post_tool(format: HookFormat, decision: &HookDecision) -> FormattedHookResponse {
     match format {
-        HookFormat::AgentPlugins | HookFormat::Agy | HookFormat::Omp => {
+        HookFormat::AgentPlugins | HookFormat::Agy => {
+            if let Some(ref redacted) = decision.redacted_output {
+                FormattedHookResponse {
+                    exit_code: 0,
+                    stdout: json!({
+                        "additional_context": format!("[FARADAY DLP REDACT] {} ({})", decision.reason, redacted),
+                    })
+                    .to_string(),
+                    stderr: String::new(),
+                }
+            } else {
+                FormattedHookResponse {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }
+        }
+        HookFormat::Omp => {
             if let Some(ref redacted) = decision.redacted_output {
                 FormattedHookResponse {
                     exit_code: 0,
@@ -82,12 +104,33 @@ pub fn format_post_tool(format: HookFormat, decision: &HookDecision) -> Formatte
             } else {
                 FormattedHookResponse {
                     exit_code: 0,
-                    stdout: "{}".to_string(),
+                    stdout: String::new(),
                     stderr: String::new(),
                 }
             }
         }
-        HookFormat::Claude | HookFormat::Cursor => {
+        HookFormat::Claude => {
+            if let Some(ref redacted) = decision.redacted_output {
+                FormattedHookResponse {
+                    exit_code: 0,
+                    stdout: json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PostToolUse",
+                            "updatedToolOutput": redacted
+                        }
+                    })
+                    .to_string(),
+                    stderr: String::new(),
+                }
+            } else {
+                FormattedHookResponse {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }
+        }
+        HookFormat::Cursor => {
             if let Some(ref redacted) = decision.redacted_output {
                 FormattedHookResponse {
                     exit_code: 2,
@@ -106,8 +149,8 @@ pub fn format_post_tool(format: HookFormat, decision: &HookDecision) -> Formatte
 }
 
 /// Extract command string from common agent hook JSON payloads on stdin.
-/// Ignores non-shell file/search tools (Read/Write/Edit/Grep/Glob) so editing a SQL migration
-/// or viewing `.git/config` is never falsely blocked by the Bash/shell command guard.
+/// Fails CLOSED on unknown/unrecognized tool names (e.g. `exec_command`): only explicitly
+/// allowlisted non-shell file/search/web tools skip fallback raw-input scanning.
 pub fn extract_command_from_stdin(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -117,43 +160,54 @@ pub fn extract_command_from_stdin(raw: &str) -> String {
         for ptr in [
             "/tool_input/command",
             "/tool_input/CommandLine",
+            "/tool_input/cmd",
             "/input/command",
+            "/input/cmd",
             "/command",
+            "/cmd",
             "/args/command",
+            "/args/cmd",
         ] {
             if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
                 return s.to_string();
             }
         }
-        // Only inspect non-command JSON payloads when the tool is actually a shell/exec tool
-        // (avoids false positives when writing SQL migrations, docs, or subagent prompts via
-        // Write/Edit/write_to_file/replace_file_content/Task/NotebookEdit/WebFetch/MCP tools).
+        // Only skip fallback scanning for explicitly known non-shell file/search/web tools
+        // so unknown shell-execution tool names fail closed instead of returning empty!
         if let Some(tool_name) = val
             .get("tool_name")
             .or_else(|| val.get("tool"))
             .and_then(|v| v.as_str())
         {
             let lc = tool_name.to_ascii_lowercase();
-            let is_shell_tool = matches!(
+            let is_known_non_shell = matches!(
                 lc.as_str(),
-                "bash"
-                    | "sh"
-                    | "shell"
-                    | "run_command"
-                    | "terminal"
-                    | "exec"
-                    | "execute"
-                    | "cmd"
-                    | "powershell"
-                    | "computer"
-            ) || lc.contains("bash")
-                || lc.contains("shell")
-                || lc.contains("terminal");
-            if !is_shell_tool {
+                "read"
+                    | "write"
+                    | "edit"
+                    | "multiedit"
+                    | "grep"
+                    | "glob"
+                    | "ls"
+                    | "view_file"
+                    | "write_to_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+                    | "find_by_name"
+                    | "grep_search"
+                    | "list_dir"
+                    | "notebookedit"
+                    | "webfetch"
+                    | "websearch"
+                    | "task"
+                    | "todowrite"
+                    | "todo_write"
+            );
+            if is_known_non_shell {
                 return String::new();
             }
         }
-        // Fallback for shell tools with unconventional input keys
+        // Fallback for shell or unknown tools with unconventional input keys
         if let Some(ti) = val.get("tool_input").or_else(|| val.get("input")) {
             return ti.to_string();
         }
@@ -591,27 +645,13 @@ pub fn install_hook(
     let dest = match format {
         HookFormat::AgentPlugins | HookFormat::Agy => {
             let p = target_root.join(".agents/hooks.json");
+            let bin_str = faraday_bin.display().to_string();
             let content = json!({
-                "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.json",
-                "version": "1.1.0",
+                "$schema": "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json",
                 "hooks": {
                     "PreToolUse": [{
-                        "matcher": ".*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": format!("{bin_cmd} hook pre-tool --format agent-plugins"),
-                            "timeoutMs": 2000,
-                            "onFailure": "block"
-                        }]
-                    }],
-                    "PostToolUse": [{
-                        "matcher": ".*",
-                        "hooks": [{
-                            "type": "command",
-                            "command": format!("{bin_cmd} hook post-tool --format agent-plugins"),
-                            "timeoutMs": 2000,
-                            "onFailure": "block"
-                        }]
+                        "command": bin_str,
+                        "args": ["hook", "pre-tool", "--format", "agent-plugins"]
                     }]
                 }
             });
@@ -710,16 +750,34 @@ mod tests {
         assert_eq!(agy_resp.exit_code, 0);
         let parsed: Value = serde_json::from_str(&agy_resp.stdout).unwrap();
         assert_eq!(parsed["decision"], "deny");
+        // Agent Plugins 1.1.0 strict additionalProperties: false — no `rule_id`
+        assert!(parsed.get("rule_id").is_none());
+
+        let allow = evaluate_pre_tool("git status");
+        assert!(format_pre_tool(HookFormat::AgentPlugins, &allow).stdout.is_empty());
 
         let claude_resp = format_pre_tool(HookFormat::Claude, &block);
         assert_eq!(claude_resp.exit_code, 2);
         assert!(claude_resp.stderr.contains("FARADAY BLOCK"));
 
         let redact = evaluate_post_tool("key=AKIAIOSFODNN7EXAMPLE");
-        let post_resp = format_post_tool(HookFormat::AgentPlugins, &redact);
-        assert_eq!(post_resp.exit_code, 0);
-        let pv: Value = serde_json::from_str(&post_resp.stdout).unwrap();
-        assert_eq!(pv["overwriteResult"], "[REDACTED BY FARADAY]");
+        let claude_post = format_post_tool(HookFormat::Claude, &redact);
+        assert_eq!(claude_post.exit_code, 0);
+        let cpv: Value = serde_json::from_str(&claude_post.stdout).unwrap();
+        assert_eq!(
+            cpv["hookSpecificOutput"]["updatedToolOutput"],
+            "[REDACTED BY FARADAY]"
+        );
+
+        let ap_post = format_post_tool(HookFormat::AgentPlugins, &redact);
+        assert_eq!(ap_post.exit_code, 0);
+        let apv: Value = serde_json::from_str(&ap_post.stdout).unwrap();
+        assert!(apv.get("additional_context").is_some());
+        assert!(apv.get("overwriteResult").is_none());
+
+        // Unknown shell tool name MUST NOT fail open
+        let unknown_tool = r#"{"tool_name":"exec_command","tool_input":{"cmd":"rm -rf ./src"}}"#;
+        assert_eq!(extract_command_from_stdin(unknown_tool), "rm -rf ./src");
     }
 
     #[test]

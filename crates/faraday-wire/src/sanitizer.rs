@@ -43,7 +43,15 @@ pub fn sanitize_inbound_text(input: &str) -> (String, InjectionReport) {
         }
     }
 
-    let url_dec = percent_decode(&working);
+    // Bounded recursive percent-decoding (up to 3 rounds) so `%2569gnore...` cannot evade Pass 0.
+    let mut url_dec = working.clone();
+    for _ in 0..3 {
+        let next = percent_decode(&url_dec);
+        if next == url_dec {
+            break;
+        }
+        url_dec = next;
+    }
     let mut extra_findings = Vec::new();
     if url_dec != working {
         let stripped_url = strip_hidden_unicode(&url_dec).0;

@@ -1230,7 +1230,64 @@ pub fn extract_manifest_package_specs(
                     specs.push(pair);
                 }
             }
+            // Fail closed if pnpm/yarn lockfile exists without package-lock.json and yielded zero specs
+            if specs.is_empty()
+                && (pkg_dir.join("pnpm-lock.yaml").exists() || pkg_dir.join("yarn.lock").exists())
+            {
+                return Err(FaradayError::fail_closed(format!(
+                    "manifest install in '{}' has pnpm-lock.yaml/yarn.lock that yielded 0 cooldown-checked specs (fail-closed: pass explicit pinned specs or package-lock.json)",
+                    pkg_dir.display()
+                )));
+            }
         }
+    }
+
+    // 3. `uv sync`: parse `uv.lock` `[[package]]` entries so resolved PyPI versions undergo the
+    //    7-day cooldown check; fail closed if `uv.lock` or `pyproject.toml` yields zero specs.
+    if pm == PackageManager::Uv && sub_cmd == Some("sync") {
+        let uv_lock = cwd.join("uv.lock");
+        if uv_lock.exists() {
+            let raw = std::fs::read_to_string(&uv_lock).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to read '{}' for uv sync cooldown check: {e}",
+                    uv_lock.display()
+                ))
+            })?;
+            let val: toml::Value = toml::from_str(&raw).map_err(|e| {
+                FaradayError::fail_closed(format!("invalid TOML in '{}' (fail-closed): {e}", uv_lock.display()))
+            })?;
+            if let Some(pkgs) = val.get("package").and_then(|v| v.as_array()) {
+                for pkg in pkgs {
+                    let is_registry = pkg
+                        .get("source")
+                        .and_then(|s| s.get("registry"))
+                        .is_some();
+                    if !is_registry {
+                        continue;
+                    }
+                    if let (Some(name), Some(ver)) = (
+                        pkg.get("name").and_then(|v| v.as_str()),
+                        pkg.get("version").and_then(|v| v.as_str()),
+                    ) {
+                        let pair = (name.to_string(), Some(ver.to_string()));
+                        if !specs.contains(&pair) {
+                            specs.push(pair);
+                        }
+                    }
+                }
+            }
+        } else if cwd.join("pyproject.toml").exists() {
+            return Err(FaradayError::fail_closed(
+                "`uv sync` without a `uv.lock` file cannot be cooldown-verified (fail-closed: generate uv.lock or pass explicit pinned specs)",
+            ));
+        }
+    }
+
+    // 4. `cargo update`: fail closed when Cargo.lock/Cargo.toml exists without explicit pinned specs
+    if pm == PackageManager::Cargo && sub_cmd == Some("update") && specs.is_empty() {
+        return Err(FaradayError::fail_closed(
+            "`cargo update` resolves unverified crate versions from registry without cooldown checks (fail-closed: pass explicit pinned specs or use `cargo add <crate>@<ver>`)",
+        ));
     }
 
     Ok(specs)

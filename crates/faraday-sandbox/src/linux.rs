@@ -2094,11 +2094,26 @@ pub fn run_linux_sandbox_full(
                 .arg(rw_abs);
         }
     }
-    // Lock root `.git` gitfile read-only if workspace is a worktree so agent cannot redirect `gitdir:`.
-    if worktree_dirs.is_some() {
+    // Pin root `.git` directory or worktree gitfile as a mountpoint FIRST so an agent inside a RW
+    // workspace cannot `mv .git .git_old && mkdir .git` or `rm -rf .git` to bypass leaf RO mounts
+    // on `.git/config`, `.git/hooks`, `.git/info`, `.git/modules`, or `.git/worktrees` (Linux
+    // `vfs_rename` / `vfs_unlink` return `EBUSY` on any mountpoint, including RW bind mounts).
+    // For directories in a RW workspace, `--bind` preserves `git add`/`git commit` lockfiles
+    // (`.git/index.lock`, `.git/HEAD.lock`), while gitfiles and non-RW workspaces stay `--ro-bind`.
+    {
         let root_dot_git = workspace_root.join(".git");
-        if fs::symlink_metadata(&root_dot_git).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-            cmd.arg("--ro-bind").arg(&root_dot_git).arg(&root_dot_git);
+        if let Ok(gmeta) = fs::symlink_metadata(&root_dot_git) {
+            if gmeta.file_type().is_symlink() {
+                return Err(FaradayError::fail_closed(format!(
+                    "refusing symlinked '.git' path '{}'",
+                    root_dot_git.display()
+                )));
+            }
+            if gmeta.is_dir() && workspace_rw_all {
+                cmd.arg("--bind").arg(&root_dot_git).arg(&root_dot_git);
+            } else {
+                cmd.arg("--ro-bind").arg(&root_dot_git).arg(&root_dot_git);
+            }
         }
     }
 
@@ -2153,7 +2168,7 @@ pub fn run_linux_sandbox_full(
                     p.display()
                 )));
             }
-            if matches!(name_s.as_ref(), "config" | "config.worktree" | "hooks") {
+            if matches!(name_s.as_ref(), "config" | "config.worktree" | "hooks" | "info") {
                 cmd.arg("--ro-bind").arg(&p).arg(&p);
             } else if ft.is_dir() && !matches!(name_s.as_ref(), "objects" | "logs" | "refs") {
                 git_sub_queue.push(p);
@@ -2164,10 +2179,18 @@ pub fn run_linux_sandbox_full(
     // Bind-mount intra-repo read_only_subpaths as read-only AFTER workspace R/W bind.
     // Coordinated under per-workspace flock so parallel `faraday run` sessions never collide.
     with_stub_lock(&stub_guard.coord_dir, || {
+        use std::os::unix::fs::MetadataExt;
         let active_stubs = read_manifest_stubs(&stub_guard.coord_dir);
         for sub in policy.effective_read_only_subpaths(allow_test_edits) {
             let abs = validate_and_resolve_subpath_no_symlink(workspace_root, &sub)?;
             if let Ok(meta) = fs::symlink_metadata(&abs) {
+                if meta.is_file() && meta.nlink() > 1 {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing hardlinked protected file '{}' (nlink={}): hardlink aliases bypass path-based RO mounts",
+                        abs.display(),
+                        meta.nlink()
+                    )));
+                }
                 if meta.is_file() && meta.len() == 0 && sub.ends_with(".json") {
                     cmd.arg("--ro-bind").arg(&empty_ro_json).arg(&abs);
                 } else if active_stubs.contains(&abs) {
@@ -2303,11 +2326,23 @@ pub fn run_linux_sandbox_full(
             listed.join(", ")
         )));
     }
-    for secret_path in &secret_paths {
-        if denied_dirs.iter().any(|d| secret_path.starts_with(d)) {
-            continue;
+    {
+        use std::os::unix::fs::MetadataExt;
+        for secret_path in &secret_paths {
+            if let Ok(smeta) = fs::symlink_metadata(secret_path) {
+                if smeta.is_file() && smeta.nlink() > 1 {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing hardlinked secret file '{}' (nlink={}): hardlink aliases expose masked secret inodes",
+                        secret_path.display(),
+                        smeta.nlink()
+                    )));
+                }
+            }
+            if denied_dirs.iter().any(|d| secret_path.starts_with(d)) {
+                continue;
+            }
+            cmd.arg("--ro-bind").arg(&sentinel_000).arg(secret_path);
         }
-        cmd.arg("--ro-bind").arg(&sentinel_000).arg(secret_path);
     }
     for denied_dir in &denied_dirs {
         cmd.arg("--ro-bind").arg(&sentinel_000_dir).arg(denied_dir);

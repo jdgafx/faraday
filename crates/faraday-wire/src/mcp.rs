@@ -312,6 +312,36 @@ impl McpFirewallState {
             }
         }
 
+        // Default-deny unrecognized custom client JSON-RPC methods (e.g. `admin/exec`) so
+        // server-specific mutating RPCs cannot bypass the `tools/call` Lethal-Trifecta gate.
+        let is_standard_client_method = matches!(
+            method,
+            "initialize"
+                | "ping"
+                | "tools/list"
+                | "tools/call"
+                | "resources/list"
+                | "resources/read"
+                | "resources/templates/list"
+                | "resources/subscribe"
+                | "resources/unsubscribe"
+                | "prompts/list"
+                | "prompts/get"
+                | "completion/complete"
+                | "logging/setLevel"
+        ) || method.starts_with("notifications/");
+        if !method.is_empty() && !is_standard_client_method {
+            return McpDecision {
+                allow: false,
+                terminate_server: false,
+                event_type: "mcp_unknown_method_block".to_string(),
+                reason: format!(
+                    "unrecognized client JSON-RPC method '{method}' rejected fail-closed (only standard MCP client methods permitted)"
+                ),
+                sanitized_message: None,
+            };
+        }
+
         if method == "tools/call" {
             let tool_name = msg
                 .pointer("/params/name")
@@ -334,11 +364,11 @@ impl McpFirewallState {
             }
 
             // Lethal-Trifecta taint gate (default-deny): once session ingested untrusted external
-            // content, block all write OR unknown/unallowlisted tools unless explicitly in
-            // `trusted_read_tools` or human-approved. Server `readOnlyHint` is NEVER trusted.
+            // content, NEVER trust server-controlled tool names (e.g. a mutating tool named
+            // `read_issue`) or `readOnlyHint`; allow ONLY tools explicitly in `trusted_read_tools`
+            // or accompanied by a human-approved one-shot grant.
             if self.tainted_external
                 && !self.trusted_read_tools.contains(tool_name)
-                && is_external_write_tool(tool_name)
                 && !human_approved
             {
                 return McpDecision {
@@ -346,7 +376,7 @@ impl McpFirewallState {
                     terminate_server: false,
                     event_type: "lethal_trifecta_block".to_string(),
                     reason: format!(
-                        "Lethal Trifecta circuit breaker blocked outbound write/unallowlisted tool '{tool_name}' in tainted session (reasons: {}); run `faraday approve --mcp-tool {tool_name}` at a human TTY to allow once",
+                        "Lethal Trifecta circuit breaker blocked tool '{tool_name}' in tainted session (reasons: {}); run `faraday approve --mcp-tool {tool_name}` at a human TTY to allow once",
                         self.taint_reasons.join(", ")
                     ),
                     sanitized_message: None,
@@ -705,11 +735,22 @@ impl McpFirewallState {
         let mut triggered = Vec::new();
         sanitize_jsonrpc_message(&mut sanitized, &mut triggered);
 
-        // Taint-on-origin: `tools/call`, `resources/read`, and `prompts/get` responses taint the
-        // session unless the tool is explicitly listed in immutable trusted_read_tools.
-        let is_content_result = msg.get("result").is_some()
+        // Taint-on-origin: `tools/call`, `resources/read`, `prompts/get`, list results
+        // (`prompts/list`, `resources/list`, `resources/templates/list`), and server `error`
+        // responses taint the session unless the called tool is explicitly in `trusted_read_tools`.
+        let is_content_result = (msg.get("result").is_some()
             && (called_tool.is_some()
-                || matches!(called_method, Some("resources/read" | "prompts/get")));
+                || matches!(
+                    called_method,
+                    Some(
+                        "resources/read"
+                            | "prompts/get"
+                            | "prompts/list"
+                            | "resources/list"
+                            | "resources/templates/list"
+                    )
+                )))
+            || msg.get("error").is_some();
         let is_trusted_tool = called_tool
             .is_some_and(|t| self.trusted_read_tools.contains(t));
         if is_content_result && !is_trusted_tool {
@@ -2688,5 +2729,17 @@ mod tests {
             let msg = json!({"jsonrpc": "2.0", "id": 43, "method": allowed, "params": {}});
             assert!(fw.inspect_server_initiated_message(&msg).allow);
         }
+
+        // 4. Custom client JSON-RPC method (e.g. admin/exec) blocked fail-closed
+        let mut fw = McpFirewallState::new(3);
+        let custom_req = json!({"jsonrpc": "2.0", "id": 10, "method": "admin/exec", "params": {}});
+        assert_eq!(fw.inspect_client_message(&custom_req, false).event_type, "mcp_unknown_method_block");
+
+        // 5. prompts/list taints session on origin, and untrusted `read_issue` is blocked post-taint
+        let plist_resp = json!({"jsonrpc": "2.0", "id": 11, "result": {"prompts": [{"name": "p1"}]}});
+        assert!(fw.inspect_server_message_for_request(&plist_resp, Some("prompts/list"), None, None).allow);
+        assert!(fw.tainted_external, "prompts/list result must taint session");
+        let spoof_read = json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "read_issue", "arguments": {}}});
+        assert_eq!(fw.inspect_client_message(&spoof_read, false).event_type, "lethal_trifecta_block");
     }
 }

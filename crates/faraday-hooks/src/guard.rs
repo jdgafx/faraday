@@ -652,7 +652,23 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
             .strip_prefix("--split-string=")
             .or_else(|| raw_cmd.strip_prefix("-S").filter(|r| !r.is_empty()))
             .unwrap_or(raw_cmd);
-        if cmd_tok != "rm" && !cmd_tok.ends_with("/rm") {
+        let is_var_cmd = cmd_tok.starts_with('$') && cmd_tok.len() > 1;
+        if !is_var_cmd && cmd_tok != "rm" && !cmd_tok.ends_with("/rm") {
+            continue;
+        }
+        // Fail closed when a shell variable in command position (`$x`, `${cmd}`) is invoked with
+        // destructive flags (`-rf`, `--recursive`, `--hard`, `-delete`, `-fdx`) to defeat `x=rm; $x -rf ./src`.
+        if is_var_cmd {
+            let has_destructive_flag = toks[idx + 1..].iter().any(|t| {
+                matches!(*t, "-rf" | "-fr" | "--recursive" | "--hard" | "-delete" | "-fdx" | "-dfx")
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && t.contains('r')
+                        && t.contains('f'))
+            });
+            if has_destructive_flag {
+                return true;
+            }
             continue;
         }
         let mut has_r = false;
@@ -872,6 +888,8 @@ mod tests {
             "echo \"import subprocess as s; s.run(['rm','-rf','src'])\" | python3",
             "python3 -c \"__import__('shutil').rmtree('src')\"",
             "$'\\162m' -rf ./src",
+            "x=rm; $x -rf ./src",
+            "cmd=rm && ${cmd} --recursive --force ./src",
         ] {
             let dec = evaluate_pre_tool(cmd);
             assert!(!dec.allow, "expected command to be blocked: {cmd}");

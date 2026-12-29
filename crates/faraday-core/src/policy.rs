@@ -252,6 +252,8 @@ pub enum NetworkMode {
 pub struct NetworkRule {
     pub host: String,
     #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default = "default_safe_methods")]
     pub methods: Vec<String>,
@@ -288,10 +290,12 @@ fn default_read_only_subpaths() -> Vec<String> {
         ".git/config",
         ".git/config.worktree",
         ".git/hooks",
+        ".git/info",
         ".git/modules",
         ".git/worktrees",
         ".gitmodules",
         ".gitattributes",
+        ".gitignore",
         ".husky",
         ".cargo/config.toml",
         ".cargo/config",
@@ -474,6 +478,7 @@ impl Default for NetworkPolicy {
             mode: default_network_mode(),
             rules: vec![NetworkRule {
                 host: "api.github.com".to_string(),
+                ports: Vec::new(),
                 tools: vec!["gh".to_string(), "git".to_string()],
                 methods: default_safe_methods(),
                 write_paths_allow: Vec::new(),
@@ -637,6 +642,7 @@ impl Policy {
             {
                 self.network.rules.push(NetworkRule {
                     host: (*llm_host).to_string(),
+                    ports: Vec::new(),
                     tools: vec!["*".to_string()],
                     methods: vec!["GET".to_string(), "HEAD".to_string(), "POST".to_string()],
                     write_paths_allow: Vec::new(),
@@ -671,6 +677,7 @@ impl Policy {
         {
             self.network.rules.push(NetworkRule {
                 host: "www.googleapis.com".to_string(),
+                ports: Vec::new(),
                 tools: vec!["*".to_string()],
                 methods: vec!["GET".to_string(), "HEAD".to_string()],
                 write_paths_allow: Vec::new(),
@@ -685,6 +692,7 @@ impl Policy {
         {
             self.network.rules.push(NetworkRule {
                 host: "github.com".to_string(),
+                ports: Vec::new(),
                 tools: vec!["*".to_string()],
                 methods: vec!["GET".to_string(), "HEAD".to_string()],
                 // Allows `git clone`/`fetch`/`pull` smart-HTTP without opening arbitrary POST writes!
@@ -711,6 +719,7 @@ impl Policy {
             {
                 self.network.rules.push(NetworkRule {
                     host: ro_host.to_string(),
+                    ports: Vec::new(),
                     tools: vec!["*".to_string()],
                     methods: vec!["GET".to_string(), "HEAD".to_string()],
                     write_paths_allow: Vec::new(),
@@ -841,12 +850,22 @@ impl Policy {
         })
     }
 
-    /// Return true if `peer_tool` is permitted to contact `host` under any HTTP method
+    /// Return Ok if `peer_tool` is permitted to contact `host:port` under any HTTP method
     /// (used for HTTPS CONNECT pre-check before TLS MITM decryption so POST-only rules work).
+    /// When `rule.ports` is empty, only default web ports (`80` / `443`) are permitted.
     pub fn check_connect_host_and_tool(
         &self,
         peer_tool: &str,
         host: &str,
+    ) -> std::result::Result<(), String> {
+        self.check_connect_host_port_and_tool(peer_tool, host, 443)
+    }
+
+    pub fn check_connect_host_port_and_tool(
+        &self,
+        peer_tool: &str,
+        host: &str,
+        port: u16,
     ) -> std::result::Result<(), String> {
         if self.network.mode == NetworkMode::DenyAll {
             return Err("network mode is deny-all".to_string());
@@ -858,6 +877,8 @@ impl Policy {
                 "untrusted binary '{peer_tool}' is not permitted to access host '{host}'"
             ));
         }
+        let mut matched_host = false;
+        let mut last_err = None;
         for rule in &self.network.rules {
             let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
             let host_matches = if let Some(suffix) = rule_host.strip_prefix("*.") {
@@ -868,23 +889,55 @@ impl Policy {
             if !host_matches {
                 continue;
             }
+            matched_host = true;
+            let port_allowed = if rule.ports.is_empty() {
+                port == 80 || port == 443
+            } else {
+                rule.ports.contains(&port)
+            };
+            if !port_allowed {
+                last_err = Some(format!(
+                    "port {port} on host '{host}' is not allowed by network.rules (configure `ports: [{port}]` explicitly)"
+                ));
+                continue;
+            }
             if !rule.tools.is_empty()
                 && !rule.tools.iter().any(|t| tool_matches_rule(&tool_lc, t))
             {
-                return Err(format!(
+                last_err = Some(format!(
                     "tool '{peer_tool}' is not permitted to access host '{host}'"
                 ));
+                continue;
             }
             return Ok(());
+        }
+        if matched_host {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
         }
         Err(format!("host '{host}' is not in network.rules allowlist"))
     }
 
-    /// Check whether an outbound L7 request is permitted for a given peer tool binary.
+    /// Check whether an outbound L7 request is permitted for a given peer tool binary
+    /// (defaults to port 443; use `check_network_request_with_port` for explicit port checks).
     pub fn check_network_request(
         &self,
         peer_tool: &str,
         host: &str,
+        method: &str,
+        path: &str,
+    ) -> std::result::Result<(), String> {
+        self.check_network_request_with_port(peer_tool, host, 443, method, path)
+    }
+
+    /// Check whether an outbound L7 request to `host:port` is permitted for a given peer tool binary.
+    /// When `rule.ports` is empty, only default web ports (`80` / `443`) are permitted.
+    pub fn check_network_request_with_port(
+        &self,
+        peer_tool: &str,
+        host: &str,
+        port: u16,
         method: &str,
         path: &str,
     ) -> std::result::Result<(), String> {
@@ -904,6 +957,8 @@ impl Policy {
             ));
         }
 
+        let mut matched_host = false;
+        let mut last_err = None;
         for rule in &self.network.rules {
             let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
             let host_matches = if let Some(suffix) = rule_host.strip_prefix("*.") {
@@ -914,6 +969,19 @@ impl Policy {
             if !host_matches {
                 continue;
             }
+            matched_host = true;
+
+            let port_allowed = if rule.ports.is_empty() {
+                port == 80 || port == 443
+            } else {
+                rule.ports.contains(&port)
+            };
+            if !port_allowed {
+                last_err = Some(format!(
+                    "port {port} on host '{host}' is not allowed by network.rules (configure `ports: [{port}]` explicitly)"
+                ));
+                continue;
+            }
 
             if !rule.tools.is_empty()
                 && !rule
@@ -921,9 +989,10 @@ impl Policy {
                     .iter()
                     .any(|t| tool_matches_rule(&tool_lc, t))
             {
-                return Err(format!(
+                last_err = Some(format!(
                     "tool '{peer_tool}' is not permitted to access host '{host}'"
                 ));
+                continue;
             }
 
             let method_allowed = rule.methods.iter().any(|m| m.eq_ignore_ascii_case(&method_uc));
@@ -948,9 +1017,10 @@ impl Policy {
                         .iter()
                         .any(|prefix| path_matches_prefix(&norm_path, prefix));
                     if !path_ok {
-                        return Err(format!(
+                        last_err = Some(format!(
                             "write path '{norm_path}' on host '{host}' not in write_paths_allow"
                         ));
+                        continue;
                     }
                 }
                 return Ok(());
@@ -966,11 +1036,16 @@ impl Policy {
                 return Ok(());
             }
 
-            return Err(format!(
+            last_err = Some(format!(
                 "method '{method_uc}' to '{host}{norm_path}' denied by policy (read-only default)"
             ));
         }
 
+        if matched_host {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
         Err(format!("host '{host}' is not in network.rules allowlist"))
     }
 }
