@@ -1225,28 +1225,140 @@ pub fn extract_manifest_package_specs(
                     }
                 }
             }
+            let had_lock_specs = !lock_specs.is_empty();
             for pair in lock_specs {
                 if !specs.contains(&pair) {
                     specs.push(pair);
                 }
             }
-            // Fail closed if pnpm/yarn lockfile exists without package-lock.json and yielded zero specs
-            if specs.is_empty()
-                && (pkg_dir.join("pnpm-lock.yaml").exists() || pkg_dir.join("yarn.lock").exists())
-            {
+            // Fail closed whenever pnpm/yarn has its own authoritative lockfile in pkg_dir or any
+            // workspace ancestor (even if a stale npm `package-lock.json` sits beside it).
+            let has_pnpm_lock = pkg_dir
+                .ancestors()
+                .any(|d| d.join("pnpm-lock.yaml").exists());
+            let has_yarn_lock = pkg_dir.ancestors().any(|d| d.join("yarn.lock").exists());
+            let uses_unparsed_pnpm_yarn_lock = (pm == PackageManager::Pnpm && has_pnpm_lock)
+                || (pm == PackageManager::Yarn && has_yarn_lock)
+                || (!had_lock_specs && (has_pnpm_lock || has_yarn_lock));
+            if uses_unparsed_pnpm_yarn_lock {
                 return Err(FaradayError::fail_closed(format!(
-                    "manifest install in '{}' has pnpm-lock.yaml/yarn.lock that yielded 0 cooldown-checked specs (fail-closed: pass explicit pinned specs or package-lock.json)",
+                    "manifest install in '{}' uses pnpm-lock.yaml/yarn.lock whose transitive dependencies cannot be cooldown-verified (fail-closed: pass explicit pinned specs or use npm with package-lock.json)",
                     pkg_dir.display()
                 )));
             }
         }
     }
 
-    // 3. `uv sync`: parse `uv.lock` `[[package]]` entries so resolved PyPI versions undergo the
-    //    7-day cooldown check; fail closed if `uv.lock` or `pyproject.toml` yields zero specs.
+    // 3. `uv sync`: honor `--project`/`--directory` (note: `-C` in `uv` is `--config-setting`,
+    //    NOT directory!), walk ancestors up to the workspace/project root like `uv` itself does,
+    //    parse `uv.lock` `[[package]]` entries for 7-day cooldown verification, and fail closed
+    //    on remote/git sources or missing `uv.lock`.
     if pm == PackageManager::Uv && sub_cmd == Some("sync") {
-        let uv_lock = cwd.join("uv.lock");
-        if uv_lock.exists() {
+        let mut uv_dir = cwd.to_path_buf();
+        let mut i = 0usize;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--" {
+                break;
+            }
+            if matches!(a, "--project" | "--directory") {
+                if let Some(dir) = args.get(i + 1) {
+                    uv_dir = cwd.join(dir);
+                    i += 2;
+                    continue;
+                }
+                return Err(FaradayError::fail_closed(format!(
+                    "missing path after {a} for `uv sync` (fail-closed)"
+                )));
+            } else if let Some(dir) = a
+                .strip_prefix("--project=")
+                .or_else(|| a.strip_prefix("--directory="))
+            {
+                uv_dir = cwd.join(dir);
+            }
+            i += 1;
+        }
+        let uv_pyproject_dir = uv_dir
+            .ancestors()
+            .find(|d| d.join("pyproject.toml").exists());
+        let uv_lock_opt = if let Some(proj_dir) = uv_pyproject_dir {
+            let anchored = proj_dir.join("uv.lock");
+            if anchored.exists() {
+                Some(anchored)
+            } else {
+                // Legitimate uv workspace members share the workspace root `uv.lock`; walk ancestors
+                // ONLY if an ancestor `pyproject.toml` explicitly lists this directory in
+                // `[tool.uv.workspace].members` (and not `exclude`). Standalone subprojects still fail closed.
+                proj_dir
+                    .ancestors()
+                    .skip(1)
+                    .find(|anc| {
+                        let anc_lock = anc.join("uv.lock");
+                        let anc_py = anc.join("pyproject.toml");
+                        if !anc_lock.exists() || !anc_py.exists() {
+                            return false;
+                        }
+                        let Ok(rel) = proj_dir.strip_prefix(anc) else {
+                            return false;
+                        };
+                        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                        let Ok(raw_py) = std::fs::read_to_string(&anc_py) else {
+                            return false;
+                        };
+                        let Ok(py_val) = toml::from_str::<toml::Value>(&raw_py) else {
+                            return false;
+                        };
+                        let Some(ws_tbl) = py_val
+                            .get("tool")
+                            .and_then(|t| t.get("uv"))
+                            .and_then(|u| u.get("workspace"))
+                        else {
+                            return false;
+                        };
+                        let match_ws_pat = |pat: &str, path: &str| -> bool {
+                            let p = pat.trim().trim_start_matches("./").trim_end_matches('/');
+                            if p == path {
+                                return true;
+                            }
+                            if let Some(prefix) = p.strip_suffix("/*") {
+                                return path
+                                    .strip_prefix(&format!("{prefix}/"))
+                                    .is_some_and(|rest| !rest.contains('/'));
+                            }
+                            if let Some(prefix) = p.strip_suffix("/**") {
+                                return path.starts_with(&format!("{prefix}/"));
+                            }
+                            false
+                        };
+                        let excluded = ws_tbl
+                            .get("exclude")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .any(|pat| match_ws_pat(pat, &rel_norm))
+                            });
+                        if excluded {
+                            return false;
+                        }
+                        ws_tbl
+                            .get("members")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .any(|pat| match_ws_pat(pat, &rel_norm))
+                            })
+                    })
+                    .map(|anc| anc.join("uv.lock"))
+            }
+        } else {
+            uv_dir
+                .ancestors()
+                .map(|d| d.join("uv.lock"))
+                .find(|p| p.exists())
+        };
+        if let Some(uv_lock) = uv_lock_opt {
             let raw = std::fs::read_to_string(&uv_lock).map_err(|e| {
                 FaradayError::fail_closed(format!(
                     "failed to read '{}' for uv sync cooldown check: {e}",
@@ -1256,14 +1368,32 @@ pub fn extract_manifest_package_specs(
             let val: toml::Value = toml::from_str(&raw).map_err(|e| {
                 FaradayError::fail_closed(format!("invalid TOML in '{}' (fail-closed): {e}", uv_lock.display()))
             })?;
+            let mut non_local_pkgs = 0usize;
+            let mut uv_registry_specs = 0usize;
             if let Some(pkgs) = val.get("package").and_then(|v| v.as_array()) {
                 for pkg in pkgs {
-                    let is_registry = pkg
-                        .get("source")
-                        .and_then(|s| s.get("registry"))
-                        .is_some();
-                    if !is_registry {
+                    let src = pkg.get("source");
+                    let is_local_workspace = src.is_some_and(|s| {
+                        s.get("virtual").is_some()
+                            || s.get("editable").is_some()
+                            || s.get("directory").is_some()
+                    });
+                    if is_local_workspace {
                         continue;
+                    }
+                    non_local_pkgs += 1;
+                    let is_registry = src.is_some_and(|s| {
+                        s.get("registry").is_some()
+                            || s.as_str().is_some_and(|u| u.starts_with("registry+"))
+                    });
+                    if !is_registry {
+                        let pkg_name = pkg
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unknown>");
+                        return Err(FaradayError::fail_closed(format!(
+                            "`uv.lock` package '{pkg_name}' uses non-registry source (git/url/direct) that cannot be cooldown-verified (fail-closed)"
+                        )));
                     }
                     if let (Some(name), Some(ver)) = (
                         pkg.get("name").and_then(|v| v.as_str()),
@@ -1273,10 +1403,17 @@ pub fn extract_manifest_package_specs(
                         if !specs.contains(&pair) {
                             specs.push(pair);
                         }
+                        uv_registry_specs += 1;
                     }
                 }
             }
-        } else if cwd.join("pyproject.toml").exists() {
+            if non_local_pkgs > 0 && uv_registry_specs == 0 {
+                return Err(FaradayError::fail_closed(format!(
+                    "`uv.lock` at '{}' yielded 0 cooldown-verified registry specs (fail-closed)",
+                    uv_lock.display()
+                )));
+            }
+        } else if uv_pyproject_dir.is_some() {
             return Err(FaradayError::fail_closed(
                 "`uv sync` without a `uv.lock` file cannot be cooldown-verified (fail-closed: generate uv.lock or pass explicit pinned specs)",
             ));
@@ -3108,5 +3245,105 @@ mod tests {
             specs.iter().any(|(name, ver)| name == "urllib3" && ver.as_deref() == Some("9.9.9")),
             "space-separated -c constraints.txt must be cooldown-checked, got: {specs:?}"
         );
+
+        // pnpm-lock.yaml alongside package.json must fail closed (unparsed transitive lockfile)
+        let pnpm_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pnpm_dir.path().join("package.json"),
+            r#"{"dependencies":{"lodash":"4.17.21"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pnpm_dir.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        // Even with a stale npm package-lock.json beside pnpm-lock.yaml, pnpm must fail closed!
+        std::fs::write(
+            pnpm_dir.path().join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.21"}}}"#,
+        )
+        .unwrap();
+        assert!(extract_manifest_package_specs(
+            PackageManager::Pnpm,
+            &s(&["install", "--frozen-lockfile"]),
+            pnpm_dir.path(),
+        )
+        .is_err());
+
+        // uv sync --project AND attached -C<dir> must read target project's uv.lock and reject non-registry git sources
+        let uv_root = tempfile::tempdir().unwrap();
+        let uv_sub = uv_root.path().join("subproj");
+        std::fs::create_dir_all(&uv_sub).unwrap();
+        std::fs::write(
+            uv_sub.join("uv.lock"),
+            "[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\nsource = { virtual = \".\" }\n\
+             [[package]]\nname = \"six\"\nversion = \"1.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        )
+        .unwrap();
+        let uv_specs = extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync", "--project", "subproj"]),
+            uv_root.path(),
+        )
+        .unwrap();
+        assert!(uv_specs.iter().any(|(n, v)| n == "six" && v.as_deref() == Some("1.16.0")));
+        let uv_specs_dir = extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync", "--directory=subproj"]),
+            uv_root.path(),
+        )
+        .unwrap();
+        assert!(uv_specs_dir.iter().any(|(n, v)| n == "six" && v.as_deref() == Some("1.16.0")));
+        // `-C` in `uv` is `--config-setting`, NOT directory: must still inspect cwd/ancestor uv.lock!
+        let uv_specs_cfg = extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync", "-Cfoo=bar"]),
+            &uv_sub,
+        )
+        .unwrap();
+        assert!(uv_specs_cfg.iter().any(|(n, v)| n == "six" && v.as_deref() == Some("1.16.0")));
+
+        std::fs::write(
+            uv_sub.join("uv.lock"),
+            "[[package]]\nname = \"evil\"\nversion = \"0.1.0\"\nsource = { git = \"https://evil.example/repo.git\" }\n",
+        )
+        .unwrap();
+        assert!(extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync", "--project", "subproj"]),
+            uv_root.path(),
+        )
+        .is_err());
+
+        // Subproject with its own pyproject.toml and NO sibling uv.lock must fail closed
+        // even when a parent directory has an unrelated uv.lock.
+        std::fs::write(
+            uv_root.path().join("uv.lock"),
+            "[[package]]\nname = \"six\"\nversion = \"1.16.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        )
+        .unwrap();
+        let uv_child = uv_root.path().join("standalone_child");
+        std::fs::create_dir_all(&uv_child).unwrap();
+        std::fs::write(uv_child.join("pyproject.toml"), "[project]\nname = \"child\"\n").unwrap();
+        assert!(extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync"]),
+            &uv_child,
+        )
+        .is_err());
+
+        // Declared [tool.uv.workspace] member resolves workspace root uv.lock cleanly
+        std::fs::write(
+            uv_root.path().join("pyproject.toml"),
+            "[project]\nname = \"root\"\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+        )
+        .unwrap();
+        let uv_member = uv_root.path().join("packages/member_a");
+        std::fs::create_dir_all(&uv_member).unwrap();
+        std::fs::write(uv_member.join("pyproject.toml"), "[project]\nname = \"member-a\"\n").unwrap();
+        let ws_specs = extract_manifest_package_specs(
+            PackageManager::Uv,
+            &s(&["sync"]),
+            &uv_member,
+        )
+        .unwrap();
+        assert!(ws_specs.iter().any(|(n, v)| n == "six" && v.as_deref() == Some("1.16.0")));
     }
 }

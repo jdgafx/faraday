@@ -442,12 +442,20 @@ pub(crate) fn extract_base64_decoded_checked(input: &str) -> (Vec<String>, bool)
 fn extract_hex_decoded(input: &str) -> Vec<String> {
     static HEX_RE: OnceLock<Regex> = OnceLock::new();
     let re = HEX_RE.get_or_init(|| Regex::new(r"\b(?:[0-9a-fA-F]{2}){12,}\b").unwrap());
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for m in re.find_iter(input) {
         if let Ok(bytes) = hex::decode(m.as_str()) {
-            if let Ok(text) = String::from_utf8(bytes) {
-                if text.chars().all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace()) {
-                    out.push(text);
+            match String::from_utf8(bytes.clone()) {
+                Ok(text) if text.chars().all(|c| c.is_ascii_graphic() || c.is_ascii_whitespace()) => {
+                    if seen.insert(text.clone()) {
+                        out.push(text);
+                    }
+                }
+                _ => {
+                    // Preserve printable ASCII runs even when prefixed/wrapped with binary bytes
+                    // like `0xff` or `0x00` (e.g. `ff || hex("AKIAIOSFODNN7EXAMPLE")`).
+                    push_printable_ascii_runs(&bytes, &mut seen, &mut out);
                 }
             }
         }
@@ -455,26 +463,36 @@ fn extract_hex_decoded(input: &str) -> Vec<String> {
     out
 }
 
-/// Remove common split-chunk obfuscators (`"`, `'`, `+`, whitespace, zero-width chars)
-/// so `"AKIA" + "IOSFODNN7" + "EXAMPLE"` and `"sk-ant-" + "api03-..."` reconstruct cleanly.
+fn is_invisible_format_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x00AD              // SOFT HYPHEN
+        | 0x034F            // COMBINING GRAPHEME JOINER
+        | 0x061C            // ARABIC LETTER MARK
+        | 0x115F..=0x1160   // Hangul filler
+        | 0x17B4..=0x17B5   // Khmer vowel inherent
+        | 0x180B..=0x180F   // Mongolian variation selectors & vowel separator
+        | 0x200B..=0x200F   // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x202A..=0x202E   // Bidi embedding/override
+        | 0x2060..=0x206F   // Word joiner, invisible ops, bidi isolates
+        | 0x3164            // Hangul filler
+        | 0xFE00..=0xFE0F   // Variation selectors
+        | 0xFEFF            // BOM / ZWNBSP
+        | 0xFFA0            // Halfwidth Hangul filler
+        | 0xE0000..=0xE007F // Unicode tag block
+        | 0xE0100..=0xE01EF // Supplementary variation selectors
+    )
+}
+
+/// Remove common split-chunk obfuscators (`"`, `'`, `+`, whitespace, zero-width/bidi/tag chars)
+/// so `"AKIA" + "IOSFODNN7" + "EXAMPLE"` and `"AKIA\u{2060}IOSFODNN7EXAMPLE"` reconstruct cleanly.
 fn dechunk_reassemble(input: &str) -> String {
     input
         .chars()
         .filter(|c| {
-            !matches!(
-                *c,
-                '\u{200B}'
-                    | '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{FEFF}'
-                    | '"'
-                    | '\''
-                    | '+'
-                    | ' '
-                    | '\t'
-                    | '\n'
-                    | '\r'
-            )
+            !is_invisible_format_char(*c)
+                && !matches!(*c, '"' | '\'' | '+' | ' ' | '\t' | '\n' | '\r')
         })
         .collect()
 }
@@ -485,21 +503,9 @@ fn dechunk_reassemble_separators(input: &str, strip_hyphen_underscore: bool) -> 
     input
         .chars()
         .filter(|c| {
-            if matches!(
-                *c,
-                '\u{200B}'
-                    | '\u{200C}'
-                    | '\u{200D}'
-                    | '\u{FEFF}'
-                    | '"'
-                    | '\''
-                    | '+'
-                    | '.'
-                    | ' '
-                    | '\t'
-                    | '\n'
-                    | '\r'
-            ) {
+            if is_invisible_format_char(*c)
+                || matches!(*c, '"' | '\'' | '+' | '.' | ' ' | '\t' | '\n' | '\r')
+            {
                 return false;
             }
             if strip_hyphen_underscore && matches!(*c, '-' | '_') {
@@ -574,9 +580,37 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
         }
     }
 
-    // Bounded recursive Base64 extraction (depth <= 3) to defeat `base64(base64(secret))`
+    // Seed Base64 recursion frontier with URL-decoded text AND any hex-decoded / hex+URL-decoded
+    // runs so `hex(base64(secret))`, `hex(url(secret))`, and `base64(hex(url(secret)))` are caught.
+    const MAX_B64_FRONTIER: usize = 128;
     let mut b64_frontier: Vec<String> = vec![url_dec.clone()];
     let mut any_b64_budget_exceeded = false;
+    let mut b64_frontier_truncated = false;
+    let enqueue_b64 = |s: String, q: &mut Vec<String>, trunc: &mut bool| {
+        let has_b64_run = s
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '=')))
+            .any(|seg| seg.len() >= 16);
+        if !has_b64_run {
+            return;
+        }
+        if q.len() < MAX_B64_FRONTIER {
+            q.push(s);
+        } else {
+            *trunc = true;
+        }
+    };
+    for hx in extract_hex_decoded(&url_dec) {
+        scan_single_pass(&hx, "hex-decoded", &mut matches);
+        let hx_url = url_decode_lossy(&hx);
+        if hx_url != hx {
+            scan_single_pass(&hx_url, "hex+url-decoded", &mut matches);
+            enqueue_b64(hx_url, &mut b64_frontier, &mut b64_frontier_truncated);
+        }
+        enqueue_b64(hx, &mut b64_frontier, &mut b64_frontier_truncated);
+    }
+
+    // Bounded recursive Base64 extraction (depth <= 3) to defeat `base64(base64(secret))`
+    // and fail closed if a payload floods the recursion frontier past budget.
     for depth in 1..=3 {
         let mut next_frontier = Vec::new();
         for candidate in &b64_frontier {
@@ -594,17 +628,49 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
                 let b64_url = url_decode_lossy(&b64);
                 if b64_url != b64 {
                     scan_single_pass(&b64_url, "base64+url-decoded", &mut matches);
+                    for hx in extract_hex_decoded(&b64_url) {
+                        scan_single_pass(&hx, "base64+url+hex-decoded", &mut matches);
+                        let hx_u = url_decode_lossy(&hx);
+                        if hx_u != hx {
+                            scan_single_pass(&hx_u, "base64+url+hex+url-decoded", &mut matches);
+                            if depth < 3 {
+                                enqueue_b64(hx_u, &mut next_frontier, &mut b64_frontier_truncated);
+                            }
+                        }
+                        if depth < 3 {
+                            enqueue_b64(hx, &mut next_frontier, &mut b64_frontier_truncated);
+                        }
+                    }
+                }
+                for hx in extract_hex_decoded(&b64) {
+                    scan_single_pass(&hx, "base64+hex-decoded", &mut matches);
+                    let hx_u = url_decode_lossy(&hx);
+                    if hx_u != hx {
+                        scan_single_pass(&hx_u, "base64+hex+url-decoded", &mut matches);
+                        if depth < 3 {
+                            enqueue_b64(hx_u, &mut next_frontier, &mut b64_frontier_truncated);
+                        }
+                    }
+                    if depth < 3 {
+                        enqueue_b64(hx, &mut next_frontier, &mut b64_frontier_truncated);
+                    }
                 }
                 let b64_dechunk = dechunk_reassemble(&b64);
                 if b64_dechunk != b64 {
                     scan_single_pass(&b64_dechunk, "base64+dechunk", &mut matches);
+                    if depth < 3 {
+                        enqueue_b64(b64_dechunk.clone(), &mut next_frontier, &mut b64_frontier_truncated);
+                    }
                 }
                 let b64_sep = dechunk_reassemble_separators(&b64, true);
                 if b64_sep != b64 && b64_sep != b64_dechunk {
                     scan_single_pass(&b64_sep, "base64+dechunk-sep", &mut matches);
                 }
-                if depth < 3 && next_frontier.len() < 16 {
-                    next_frontier.push(b64);
+                if depth < 3 {
+                    if b64_url != b64 {
+                        enqueue_b64(b64_url, &mut next_frontier, &mut b64_frontier_truncated);
+                    }
+                    enqueue_b64(b64, &mut next_frontier, &mut b64_frontier_truncated);
                 }
             }
         }
@@ -613,17 +679,17 @@ pub fn scan_outbound_payload(raw_text: &str) -> DlpReport {
         }
         b64_frontier = next_frontier;
     }
-    if any_b64_budget_exceeded && matches.is_empty() {
+    if (any_b64_budget_exceeded || b64_frontier_truncated) && matches.is_empty() {
         matches.push(DlpMatch {
             rule_id: "dlp_oversized_base64_payload".to_string(),
             category: "dlp_budget".to_string(),
-            encoding_pass: "base64-budget".to_string(),
+            encoding_pass: if b64_frontier_truncated {
+                "base64-frontier-budget".to_string()
+            } else {
+                "base64-budget".to_string()
+            },
             sample_redacted: "[base64-budget-exceeded]".to_string(),
         });
-    }
-
-    for hx in extract_hex_decoded(&url_dec) {
-        scan_single_pass(&hx, "hex-decoded", &mut matches);
     }
 
     let dechunked = dechunk_reassemble(&url_dec);
@@ -959,5 +1025,56 @@ mod tests {
         let b1 = base64::engine::general_purpose::STANDARD.encode(canary);
         let b2 = base64::engine::general_purpose::STANDARD.encode(&b1);
         assert!(scan_outbound_payload(&b2).blocked, "double-Base64 secret must be blocked");
+        let b64_hex = base64::engine::general_purpose::STANDARD.encode(hex::encode(canary));
+        assert!(scan_outbound_payload(&b64_hex).blocked, "base64(hex(secret)) must be blocked");
+        let url_b1 = format!("%{:02X}{}", b1.as_bytes()[0], &b1[1..]);
+        let b64_url_b64 = base64::engine::general_purpose::STANDARD.encode(&url_b1);
+        assert!(
+            scan_outbound_payload(&b64_url_b64).blocked,
+            "base64(url(base64(secret))) must be blocked"
+        );
+        // Binary-prefixed hex secret (0xff || hex(canary)) must be caught via printable ASCII runs
+        let bin_hex = format!("ff{}", hex::encode(canary));
+        assert!(
+            scan_outbound_payload(&bin_hex).blocked,
+            "0xff-prefixed hex secret must be blocked"
+        );
+        // U+2060 WORD JOINER invisible format char splitting secret must be caught
+        let wj_secret = "AKIA\u{2060}IOSFODNN7EXAMPLE";
+        assert!(
+            scan_outbound_payload(wj_secret).blocked,
+            "U+2060 word-joiner split secret must be blocked"
+        );
+        // 64 benign Base64 tokens preceding double-Base64 secret must not exhaust frontier silently
+        let mut flooded = String::new();
+        for i in 0..64 {
+            let benign = base64::engine::general_purpose::STANDARD.encode(format!("AAAAAAAAAAAAAAAAAA{i:02}"));
+            flooded.push_str(&benign);
+            flooded.push(' ');
+        }
+        flooded.push_str(&b2);
+        assert!(
+            scan_outbound_payload(&flooded).blocked,
+            "frontier-flooded double-Base64 secret must be blocked"
+        );
+        // U+00AD SOFT HYPHEN & U+061C ARABIC LETTER MARK
+        assert!(scan_outbound_payload("AKIA\u{00AD}IOSFODNN7EXAMPLE").blocked);
+        assert!(scan_outbound_payload("AKIA\u{061C}IOSFODNN7EXAMPLE").blocked);
+        // hex(base64(canary)), hex(url(canary)), base64(hex(url(canary)))
+        assert!(
+            scan_outbound_payload(&hex::encode(&b1)).blocked,
+            "hex(base64(secret)) must be blocked"
+        );
+        let url_canary = format!("%41{}", &canary[1..]);
+        assert!(
+            scan_outbound_payload(&hex::encode(&url_canary)).blocked,
+            "hex(url(secret)) must be blocked"
+        );
+        let b64_hex_url =
+            base64::engine::general_purpose::STANDARD.encode(hex::encode(&url_canary));
+        assert!(
+            scan_outbound_payload(&b64_hex_url).blocked,
+            "base64(hex(url(secret))) must be blocked"
+        );
     }
 }

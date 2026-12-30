@@ -1442,13 +1442,28 @@ pub fn verify_diff_in_repo(
         if let Some(added) = line.strip_prefix('+') {
             if current_is_symlink {
                 let target = added.trim();
-                let norm = target.replace('\\', "/");
-                if norm.starts_with('/')
-                    || norm == ".."
-                    || norm.starts_with("../")
-                    || norm.contains("/../")
-                    || norm.ends_with("/..")
-                    || is_protected_path(&norm)
+                let raw_norm = target.replace('\\', "/");
+                let cleaned_segs: Vec<&str> = raw_norm
+                    .split('/')
+                    .filter(|seg| !seg.is_empty() && *seg != ".")
+                    .collect();
+                let norm = cleaned_segs.join("/");
+                let mut resolved_protected = is_protected_path(&norm);
+                if !resolved_protected {
+                    let parent = current_file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    let combined = if parent.is_empty() {
+                        norm.clone()
+                    } else {
+                        format!("{parent}/{norm}")
+                    };
+                    if is_protected_path(&combined) {
+                        resolved_protected = true;
+                    }
+                }
+                if raw_norm.starts_with('/')
+                    || raw_norm == ".."
+                    || cleaned_segs.contains(&"..")
+                    || resolved_protected
                 {
                     violations.push(DiffViolation {
                         rule: "tracked_symlink_escape".to_string(),
@@ -2171,6 +2186,21 @@ new file mode 120000\n\
 +../../.git/config\n";
         let rep_sym = verify_diff(sym_diff, "", &VerifyDiffOptions::default());
         assert!(!rep_sym.pass && rep_sym.violations.iter().any(|v| v.rule == "tracked_symlink_escape"));
+
+        let dot_sym_diff = "diff --git a/link_dot b/link_dot\n\
+new file mode 120000\n\
+--- /dev/null\n\
++++ b/link_dot\n\
+@@ -0,0 +1 @@\n\
++./.git/./hooks/pre-push\n";
+        let rep_dot_sym = verify_diff(dot_sym_diff, "", &VerifyDiffOptions::default());
+        assert!(
+            !rep_dot_sym.pass
+                && rep_dot_sym
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "tracked_symlink_escape")
+        );
 
         let bin_diff = "diff --git a/tests/app.test.ts b/tests/app.test.ts\n\
 GIT binary patch\n\

@@ -329,7 +329,11 @@ impl McpFirewallState {
                 | "prompts/get"
                 | "completion/complete"
                 | "logging/setLevel"
-        ) || method.starts_with("notifications/");
+                | "notifications/initialized"
+                | "notifications/cancelled"
+                | "notifications/progress"
+                | "notifications/roots/list_changed"
+        );
         if !method.is_empty() && !is_standard_client_method {
             return McpDecision {
                 allow: false,
@@ -2730,10 +2734,14 @@ mod tests {
             assert!(fw.inspect_server_initiated_message(&msg).allow);
         }
 
-        // 4. Custom client JSON-RPC method (e.g. admin/exec) blocked fail-closed
+        // 4. Custom client JSON-RPC methods (including non-standard notifications/*) blocked fail-closed
         let mut fw = McpFirewallState::new(3);
         let custom_req = json!({"jsonrpc": "2.0", "id": 10, "method": "admin/exec", "params": {}});
         assert_eq!(fw.inspect_client_message(&custom_req, false).event_type, "mcp_unknown_method_block");
+        let custom_notif = json!({"jsonrpc": "2.0", "method": "notifications/admin/exec", "params": {}});
+        assert_eq!(fw.inspect_client_message(&custom_notif, false).event_type, "mcp_unknown_method_block");
+        let std_notif = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert!(fw.inspect_client_message(&std_notif, false).allow);
 
         // 5. prompts/list taints session on origin, and untrusted `read_issue` is blocked post-taint
         let plist_resp = json!({"jsonrpc": "2.0", "id": 11, "result": {"prompts": [{"name": "p1"}]}});

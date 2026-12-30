@@ -652,20 +652,33 @@ fn is_rm_rf_outside_tmp(cmd: &str) -> bool {
             .strip_prefix("--split-string=")
             .or_else(|| raw_cmd.strip_prefix("-S").filter(|r| !r.is_empty()))
             .unwrap_or(raw_cmd);
-        let is_var_cmd = cmd_tok.starts_with('$') && cmd_tok.len() > 1;
-        if !is_var_cmd && cmd_tok != "rm" && !cmd_tok.ends_with("/rm") {
+        let cmd_unquoted = cmd_tok.trim_matches(['"', '\'']);
+        let is_var_cmd = cmd_unquoted.starts_with('$') && cmd_unquoted.len() > 1;
+        if !is_var_cmd && cmd_unquoted != "rm" && !cmd_unquoted.ends_with("/rm") {
             continue;
         }
-        // Fail closed when a shell variable in command position (`$x`, `${cmd}`) is invoked with
-        // destructive flags (`-rf`, `--recursive`, `--hard`, `-delete`, `-fdx`) to defeat `x=rm; $x -rf ./src`.
+        // Fail closed when a shell variable in command position (`$x`, `"$x"`, `${cmd}`) is invoked with
+        // destructive flags (`-rf`, split `-r -f`, `--recursive`, `--hard`, `-delete`, `-fdx`) to defeat
+        // `x=rm; $x -rf ./src` and `x=rm; "$x" -r -f ./src`.
         if is_var_cmd {
-            let has_destructive_flag = toks[idx + 1..].iter().any(|t| {
-                matches!(*t, "-rf" | "-fr" | "--recursive" | "--hard" | "-delete" | "-fdx" | "-dfx")
-                    || (t.starts_with('-')
-                        && !t.starts_with("--")
-                        && t.contains('r')
-                        && t.contains('f'))
-            });
+            let mut has_destructive_flag = false;
+            for t in &toks[idx + 1..] {
+                let clean = t.trim_matches(['"', '\'']);
+                if matches!(
+                    clean,
+                    "-r" | "-R" | "-rf" | "-fr" | "--recursive" | "--hard" | "-delete" | "-fdx" | "-dfx"
+                ) {
+                    has_destructive_flag = true;
+                    break;
+                }
+                if clean.starts_with('-')
+                    && !clean.starts_with("--")
+                    && (clean.contains('r') || clean.contains('R'))
+                {
+                    has_destructive_flag = true;
+                    break;
+                }
+            }
             if has_destructive_flag {
                 return true;
             }
@@ -889,6 +902,12 @@ mod tests {
             "python3 -c \"__import__('shutil').rmtree('src')\"",
             "$'\\162m' -rf ./src",
             "x=rm; $x -rf ./src",
+            "x=rm; $x -r ./src",
+            "x=rm; $x -R ./src",
+            "x=rm; \"$x\" -rf ./src",
+            "x=rm; \"${x}\" -r -f ./src",
+            "x=rm; '$x' -rf ./src",
+            "\"rm\" -rf ./src",
             "cmd=rm && ${cmd} --recursive --force ./src",
         ] {
             let dec = evaluate_pre_tool(cmd);

@@ -871,7 +871,9 @@ async fn handle_buffered_http(
                     content_encoding_kind = Some("gzip");
                     match crate::inflate::decompress_gzip_bounded(&body, max_body) {
                         Ok(mut dec) => {
-                            // Unwrap nested gzip-inside-gzip up to depth 3 within max_body budget
+                            // Unwrap nested gzip-inside-gzip up to depth 3 within max_body budget;
+                            // fail closed (400/413) on malformed inner gzip or >3 nested layers so
+                            // compressed secrets cannot bypass DLP.
                             for _ in 0..2 {
                                 if dec.len() >= 2 && dec[0] == 0x1f && dec[1] == 0x8b {
                                     match crate::inflate::decompress_gzip_bounded(&dec, max_body) {
@@ -882,11 +884,22 @@ async fn handle_buffered_http(
                                             let mut inner = reader.into_inner();
                                             return write_http_error(&mut inner, 413, "Payload Too Large", reason).await;
                                         }
-                                        Err(_) => break,
+                                        Err(e) => {
+                                            let reason = format!("malformed nested gzip request body rejected fail-closed ({e})");
+                                            let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", &reason, safe_log_path.as_bytes());
+                                            let mut inner = reader.into_inner();
+                                            return write_http_error(&mut inner, 400, "Bad Request", &reason).await;
+                                        }
                                     }
                                 } else {
                                     break;
                                 }
+                            }
+                            if dec.len() >= 2 && dec[0] == 0x1f && dec[1] == 0x8b {
+                                let reason = "nested gzip request body exceeds max nesting depth (3 layers) rejected fail-closed";
+                                let _ = state.record_event("dlp_encoding_block", &tool, &host, "deny", reason, safe_log_path.as_bytes());
+                                let mut inner = reader.into_inner();
+                                return write_http_error(&mut inner, 400, "Bad Request", reason).await;
                             }
                             dlp_body_bytes = Some(dec);
                         }

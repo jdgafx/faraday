@@ -550,8 +550,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
             let faraday_home = resolve_faraday_home(home.as_deref())?;
             fs::create_dir_all(&faraday_home)?;
-            // Fail closed if FARADAY_HOME is inside the writable workspace (protects signing & CA keys!).
+            // Fail closed if FARADAY_HOME or host HOME is inside/equal to the writable workspace.
             Policy::validate_home_not_in_workspace(&faraday_home, &ws)?;
+            if let Some(host_home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                let host_home_p = PathBuf::from(host_home);
+                let home_c = host_home_p.canonicalize().unwrap_or(host_home_p);
+                let ws_c = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+                if home_c.starts_with(&ws_c) {
+                    return Err(FaradayError::fail_closed(format!(
+                        "refusing to run with workspace '{}' equal to or containing host HOME '{}' (would expose host credentials and startup files)",
+                        ws_c.display(),
+                        home_c.display()
+                    )));
+                }
+            }
 
             let snap_id = if no_snapshot {
                 None
@@ -1164,8 +1176,16 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             home,
         } => {
             let pinned = match pubkey {
-                Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-                _ => {
+                Some(p) => {
+                    let trimmed = p.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(FaradayError::fail_closed(
+                            "verify-receipt --pubkey must be a non-empty hex-encoded Ed25519 public key",
+                        ));
+                    }
+                    trimmed
+                }
+                None => {
                     let faraday_home = resolve_faraday_home(home.as_deref())?;
                     let pub_path = faraday_home.join("keys").join("signing.pub");
                     let raw = fs::read_to_string(&pub_path).map_err(|e| {
@@ -1293,18 +1313,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     .map(|s| String::from_utf8_lossy(s).to_string())
                     .filter(|p| {
                         let norm = p.replace('\\', "/");
-                        !matches!(
-                            norm.split('/').next().unwrap_or(""),
-                            "target"
-                                | "node_modules"
-                                | ".venv"
-                                | "venv"
-                                | "__pycache__"
-                                | ".pytest_cache"
-                                | ".mypy_cache"
-                                | ".next"
-                                | ".nuxt"
-                        )
+                        !norm.split('/').any(|seg| {
+                            matches!(
+                                seg,
+                                "target"
+                                    | "node_modules"
+                                    | ".venv"
+                                    | "venv"
+                                    | "__pycache__"
+                                    | ".pytest_cache"
+                                    | ".mypy_cache"
+                                    | ".next"
+                                    | ".nuxt"
+                            )
+                        })
                     })
                     .collect();
                 (

@@ -52,14 +52,27 @@ jobs:
           sh -n ./install.sh
           if command -v shellcheck >/dev/null 2>&1; then shellcheck ./install.sh; fi
 
-      - name: Anti-reward-hacking diff gate (PRs — built from trusted base ref)
-        if: github.event_name == 'pull_request'
+  verify-diff:
+    name: Anti-reward-hacking diff gate (isolated trusted-base build)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build trusted-base binary and verify PR diff (zero PR code executed)
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           git worktree add --detach /tmp/faraday-trusted-base "origin/${BASE_REF}"
+          # Build inside /tmp/faraday-trusted-base subshell so PR `.cargo/config.toml` cannot run `rustc-wrapper`.
           (cd /tmp/faraday-trusted-base && cargo build --release --locked --bin faraday)
+          # Current working directory remains the PR checkout, so verify-diff inspects the actual PR diff.
           /tmp/faraday-trusted-base/target/release/faraday verify-diff --base "origin/${BASE_REF}"
           git worktree remove --force /tmp/faraday-trusted-base
 
@@ -79,14 +92,19 @@ jobs:
         run: |
           ./target/release/faraday doctor --json --home /tmp/faraday-mac-home
           ./target/release/faraday run --dry-run -v -- true | grep -q "deny-lsopen"
-          mkdir -p /tmp/faraday-mac-ws
+          mkdir -p /tmp/faraday-mac-ws/.git/hooks
+          printf "[core]\n\trepositoryformatversion = 0\n" > /tmp/faraday-mac-ws/.git/config
           printf "CANARY_MAC_ENV=top_secret_value\n" > /tmp/faraday-mac-ws/.env
           ./target/release/faraday run --no-snapshot --preset strict --home /tmp/faraday-mac-home --workspace /tmp/faraday-mac-ws -- /usr/bin/true
           if ./target/release/faraday run --no-snapshot --preset strict --home /tmp/faraday-mac-home --workspace /tmp/faraday-mac-ws -- /bin/cat /tmp/faraday-mac-ws/.env >/dev/null 2>&1; then
             echo "FAIL: Seatbelt allowed reading .env!" >&2
             exit 1
           fi
-          echo "PASS: live macOS Seatbelt allowed /usr/bin/true and blocked .env read"
+          if ./target/release/faraday run --no-snapshot --preset strict --home /tmp/faraday-mac-home --workspace /tmp/faraday-mac-ws -- /bin/mv /tmp/faraday-mac-ws/.git /tmp/faraday-mac-ws/.git_bak >/dev/null 2>&1; then
+            echo "FAIL: Seatbelt allowed mv .git .git_bak directory rename bypass!" >&2
+            exit 1
+          fi
+          echo "PASS: live macOS Seatbelt allowed /usr/bin/true, blocked .env read, and blocked mv .git .git_bak"
 
   windows:
     name: Windows (build, workspace tests & backend probe)

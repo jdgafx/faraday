@@ -326,9 +326,12 @@ pub fn generate_seatbelt_profile_with_controls(
         }
     }
 
-    // Lock dangerous user-scope execution hooks & configs inside `$HOME` overlay (case-insensitive for APFS).
+    // Lock dangerous user-scope execution hooks & configs inside `$HOME` overlay (case-insensitive for APFS),
+    // and deny `file-write-unlink` on their parent directories (e.g. `.codex`, `.claude`, `.config`)
+    // so `mv .codex .codex_bak` cannot bypass anchored path denies via directory rename(2).
     if let Some(ref overlay) = overlay_canon {
         let esc_ov_re = regex_escape_sbpl_ci(&overlay.display().to_string());
+        let mut overlay_parent_dirs = std::collections::BTreeSet::new();
         for &(sub, is_file) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
             let abs = overlay.join(sub);
             let esc = sbpl_escape(&abs.display().to_string());
@@ -342,10 +345,27 @@ pub fn generate_seatbelt_profile_with_controls(
                     "(deny file-write* (literal \"{esc}\") (subpath \"{esc}\") (regex #\"^{esc_ov_re}/{sub_ci}(/|$)\"))"
                 ));
             }
+            let mut cur = Path::new(sub);
+            while let Some(p) = cur.parent() {
+                if p.as_os_str().is_empty() {
+                    break;
+                }
+                overlay_parent_dirs.insert(p.to_string_lossy().to_string());
+                cur = p;
+            }
+        }
+        for pdir in overlay_parent_dirs {
+            let abs = overlay.join(&pdir);
+            let esc = sbpl_escape(&abs.display().to_string());
+            let p_ci = regex_escape_sbpl_ci(&pdir);
+            lines.push(format!(
+                "(deny file-write-unlink (literal \"{esc}\") (regex #\"^{esc_ov_re}/{p_ci}$\"))"
+            ));
         }
     }
 
     let esc_ws_re = regex_escape_sbpl_ci(&ws_canon.display().to_string());
+    let mut ws_parent_dirs = std::collections::BTreeSet::new();
     for sub in policy.effective_read_only_subpaths(allow_test_edits) {
         let abs = ws_canon.join(&sub);
         let esc = sbpl_escape(&abs.display().to_string());
@@ -376,6 +396,25 @@ pub fn generate_seatbelt_profile_with_controls(
                 "(deny file-write* (literal \"{esc}\") (subpath \"{esc}\") (regex #\"^{esc_ws_re}/{sub_ci}(/|$)\"))"
             ));
         }
+        let mut cur = Path::new(&sub);
+        while let Some(p) = cur.parent() {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            ws_parent_dirs.insert(p.to_string_lossy().to_string());
+            cur = p;
+        }
+    }
+    // Pin parent directories of protected RO subpaths (e.g. `.git`, `.cargo`, `.github`) against
+    // `rename(2)`/`unlink(2)` so `mv .git .git_bak` fails with EPERM while normal `git commit`
+    // writes inside `.git/objects` and `.git/refs` continue to work.
+    for pdir in ws_parent_dirs {
+        let abs = ws_canon.join(&pdir);
+        let esc = sbpl_escape(&abs.display().to_string());
+        let p_ci = regex_escape_sbpl_ci(&pdir);
+        lines.push(format!(
+            "(deny file-write-unlink (literal \"{esc}\") (regex #\"^{esc_ws_re}/{p_ci}$\"))"
+        ));
     }
     // Also lock git submodule & worktree configs, config.worktree, hooks, AND dynamic nested `.git` creation in-kernel.
     // All SBPL regex patterns use ASCII case-insensitive character classes (`[gG][iI][tT]`) so default
@@ -559,6 +598,7 @@ pub fn generate_login_seatbelt_profile(
     lines.push("(allow network-bind (local tcp \"localhost:*\"))".to_string());
     lines.push(";; Deny-last locks on overlay protected hook/config files & host secrets".to_string());
     let esc_ov_re = regex_escape_sbpl_ci(&overlay_canon.display().to_string());
+    let mut login_overlay_parents = std::collections::BTreeSet::new();
     for &(sub, is_file) in crate::PROTECTED_HOME_OVERLAY_SUBPATHS {
         let abs = overlay_canon.join(sub);
         let esc = sbpl_escape(&abs.display().to_string());
@@ -572,6 +612,22 @@ pub fn generate_login_seatbelt_profile(
                 "(deny file-write* (literal \"{esc}\") (subpath \"{esc}\") (regex #\"^{esc_ov_re}/{sub_ci}(/|$)\"))"
             ));
         }
+        let mut cur = Path::new(sub);
+        while let Some(p) = cur.parent() {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            login_overlay_parents.insert(p.to_string_lossy().to_string());
+            cur = p;
+        }
+    }
+    for pdir in login_overlay_parents {
+        let abs = overlay_canon.join(&pdir);
+        let esc = sbpl_escape(&abs.display().to_string());
+        let p_ci = regex_escape_sbpl_ci(&pdir);
+        lines.push(format!(
+            "(deny file-write-unlink (literal \"{esc}\") (regex #\"^{esc_ov_re}/{p_ci}$\"))"
+        ));
     }
     for host_secret in [
         ".ssh",
@@ -946,6 +1002,14 @@ mod tests {
             .find("(deny file-write* (literal \"/Users/dev/.faraday/homes/claude/.claude/settings.json\")")
             .unwrap();
         assert!(ov_deny > ov_allow, "overlay protected config deny must appear after overlay allow");
+        assert!(
+            overlay_profile.contains("(deny file-write-unlink (literal \"/work/repo/.git\")"),
+            "macOS Seatbelt must deny file-write-unlink on .git to block mv .git .git_bak"
+        );
+        assert!(
+            overlay_profile.contains("(deny file-write-unlink (literal \"/Users/dev/.faraday/homes/claude/.codex\")"),
+            "macOS Seatbelt must deny file-write-unlink on overlay .codex parent dir"
+        );
         // Ensure zero Kleene `*` or nested `+)?` quantifiers inside any SBPL `(regex #"...")` clause
         // (macOS 15 libsandbox rejects them with `unsupported syntax: kleene star`).
         for line in profile.lines() {

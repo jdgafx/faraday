@@ -176,11 +176,27 @@ pub fn probe_windows_environment() -> BackendProbe {
     }
 }
 
+/// Returns true whenever `policy` enforces any workspace or network boundary that cannot be
+/// faithfully upheld by OpenShell MXC or Docker `sbx` alone (requiring Linux `faraday` via WSL2).
+/// Both `NetworkMode::DenyAll` and `NetworkMode::ProxyOnly` (which enforces L7 wire proxy/DLP
+/// and treats empty `rules` as implicit deny-all) require full Faraday enforcement.
+pub fn policy_requires_full_enforcement(policy: &faraday_core::Policy) -> bool {
+    !policy.workspace.deny_read_write.is_empty()
+        || !policy.workspace.read_only_subpaths.is_empty()
+        || policy.workspace.allow_write.is_empty()
+        || !policy.workspace.allow_write.iter().all(|p| p == ".")
+        || matches!(
+            policy.network.mode,
+            faraday_core::NetworkMode::DenyAll | faraday_core::NetworkMode::ProxyOnly
+        )
+        || !policy.network.rules.is_empty()
+}
+
 /// Execute `command` on Windows by delegating to a backend that can enforce `policy`.
-/// Full `faraday.yaml` enforcement (workspace secret masks, read-only subpaths, and wire firewall)
-/// is delegated to WSL2 running Linux `faraday run`. OpenShell/Docker `sbx` cannot apply Faraday's
-/// intra-repo masks or wire policy on their own and therefore fail closed unless policy has no
-/// workspace/network restrictions.
+/// Full `faraday.yaml` enforcement (workspace secret masks, read-only subpaths, `allow_write`,
+/// and wire firewall) is delegated to WSL2 running Linux `faraday run` with the exact serialized
+/// outer `policy`. OpenShell/Docker `sbx` cannot apply Faraday's intra-repo masks or wire policy
+/// on their own and therefore fail closed whenever any workspace/network restriction is active.
 #[cfg(target_os = "windows")]
 pub fn run_windows_sandbox(
     policy: &faraday_core::Policy,
@@ -192,17 +208,64 @@ pub fn run_windows_sandbox(
     }
     let probe = probe_windows_environment();
     let backend = select_windows_backend(&probe)?;
-    let requires_full_policy = !policy.workspace.deny_read_write.is_empty()
-        || !policy.workspace.read_only_subpaths.is_empty()
-        || !policy.network.rules.is_empty();
+    let requires_full_policy = policy_requires_full_enforcement(policy);
+    let mut _temp_policy_guard: Option<tempfile::TempPath> = None;
     let mut cmd = match backend {
         WindowsBackend::Wsl2 => {
+            // Serialize the exact resolved outer Policy (including `--profile` / `--preset`)
+            // to a temporary YAML file and forward it via `wslpath -a` so WSL2 never silently
+            // substitutes a weaker workspace/default policy.
+            let yaml = serde_yaml::to_string(policy).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to serialize policy for WSL2 delegation: {e}"
+                ))
+            })?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix("faraday-wsl-policy-")
+                .suffix(".yaml")
+                .tempfile()
+                .map_err(|e| {
+                    FaradayError::fail_closed(format!(
+                        "failed to create temp policy file for WSL2 delegation: {e}"
+                    ))
+                })?;
+            use std::io::Write;
+            tmp.write_all(yaml.as_bytes()).map_err(|e| {
+                FaradayError::fail_closed(format!(
+                    "failed to write temp policy file for WSL2 delegation: {e}"
+                ))
+            })?;
+            let temp_path = tmp.into_temp_path();
+            let wp_out = Command::new("wsl.exe")
+                .args(["wslpath", "-a"])
+                .arg(temp_path.as_os_str())
+                .output()
+                .map_err(|e| {
+                    FaradayError::fail_closed(format!(
+                        "failed to translate temp policy path via wslpath: {e}"
+                    ))
+                })?;
+            if !wp_out.status.success() {
+                return Err(FaradayError::fail_closed(format!(
+                    "wslpath failed to translate temp policy path: {}",
+                    String::from_utf8_lossy(&wp_out.stderr).trim()
+                )));
+            }
+            let wsl_policy_path = String::from_utf8_lossy(&wp_out.stdout).trim().to_string();
+            if wsl_policy_path.is_empty() {
+                return Err(FaradayError::fail_closed(
+                    "wslpath returned empty policy path for WSL2 delegation",
+                ));
+            }
+            _temp_policy_guard = Some(temp_path);
             let mut c = Command::new("wsl.exe");
             c.arg("--cd")
                 .arg(workspace_root)
                 .arg("--")
                 .arg("faraday")
                 .arg("run")
+                .arg("--profile")
+                .arg(&wsl_policy_path)
                 .arg("--")
                 .args(command);
             c
@@ -210,7 +273,7 @@ pub fn run_windows_sandbox(
         WindowsBackend::OpenShellMxc | WindowsBackend::DockerSbx => {
             if requires_full_policy {
                 return Err(FaradayError::fail_closed(format!(
-                    "Windows backend {backend:?} cannot enforce faraday.yaml secret masks, read_only_subpaths, or wire firewall rules; install WSL2 with Linux `faraday` for fail-closed policy enforcement"
+                    "Windows backend {backend:?} cannot enforce faraday.yaml secret masks, read_only_subpaths, allow_write, or wire firewall rules; install WSL2 with Linux `faraday` for fail-closed policy enforcement"
                 )));
             }
             let bin = match backend {
@@ -289,5 +352,21 @@ mod tests {
         assert!(check_sbx_version("sbx version v0.55.0-beta").is_err());
         assert!(check_sbx_version("sbx version v0.55.0-rc1").is_err());
         assert!(check_sbx_version("sbx version v0.55.1-beta").is_ok());
+
+        // Restrictive allow_write or DenyAll must require full WSL2 enforcement
+        let mut p_allow_write = faraday_core::Policy::default();
+        p_allow_write.workspace.deny_read_write.clear();
+        p_allow_write.workspace.read_only_subpaths.clear();
+        p_allow_write.workspace.allow_write = vec!["src".to_string()];
+        p_allow_write.network.rules.clear();
+        p_allow_write.network.mode = faraday_core::NetworkMode::ProxyOnly;
+        assert!(policy_requires_full_enforcement(&p_allow_write));
+
+        p_allow_write.workspace.allow_write = vec![".".to_string()];
+        // ProxyOnly with empty rules is implicit deny-all and enforces L7 wire proxy/DLP
+        assert!(policy_requires_full_enforcement(&p_allow_write));
+
+        p_allow_write.network.mode = faraday_core::NetworkMode::DenyAll;
+        assert!(policy_requires_full_enforcement(&p_allow_write));
     }
 }

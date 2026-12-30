@@ -498,7 +498,8 @@ export default async function faradayPreHook(event: unknown): Promise<void> {{
   }}
   const raw = (res.stdout ?? "").trim();
   if (!raw) {{
-    throw new Error("[FARADAY FAIL-CLOSED] hook returned empty stdout");
+    // Agent Plugins 1.1.0 / Omp returns exit 0 + empty stdout on allow.
+    return;
   }}
   const parsed = JSON.parse(raw) as {{ decision?: string; reason?: string }};
   if (parsed.decision === "deny") {{
@@ -512,7 +513,10 @@ export default async function faradayPreHook(event: unknown): Promise<void> {{
 fn contains_faraday_hook(text: &str) -> bool {
     text.contains("faraday hook")
         || (text.contains("faraday")
-            && (text.contains(" hook pre-tool") || text.contains(" hook post-tool")))
+            && (text.contains(" hook pre-tool")
+                || text.contains(" hook post-tool")
+                || text.contains("\"pre-tool\"")
+                || text.contains("\"post-tool\"")))
 }
 
 /// Detect overlapping Claude/Cursor/Copilot hook configs under a target root directory
@@ -652,6 +656,10 @@ pub fn install_hook(
                     "PreToolUse": [{
                         "command": bin_str,
                         "args": ["hook", "pre-tool", "--format", "agent-plugins"]
+                    }],
+                    "PostToolUse": [{
+                        "command": bin_str,
+                        "args": ["hook", "post-tool", "--format", "agent-plugins"]
                     }]
                 }
             });
@@ -870,5 +878,21 @@ mod tests {
             assert!(!outside.path().join(".claude/settings.json").exists());
             assert!(!outside.path().join(".omp/hooks/pre/faraday.ts").exists());
         }
+
+        // AgentPlugins reinstall must be idempotent (no duplicate entries) and include PostToolUse
+        let ap_dir = tempfile::tempdir().unwrap();
+        install_hook(ap_dir.path(), HookFormat::AgentPlugins, bin).unwrap();
+        install_hook(ap_dir.path(), HookFormat::AgentPlugins, bin).unwrap();
+        let ap_cfg: Value = serde_json::from_str(
+            &fs::read_to_string(ap_dir.path().join(".agents/hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ap_cfg["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(ap_cfg["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+        // Generated Omp TS hook must return cleanly (allow) on empty stdout with exit 0
+        let omp_ts = generate_omp_hook_ts(bin);
+        assert!(omp_ts.contains("if (!raw)"));
+        assert!(!omp_ts.contains("hook returned empty stdout"));
     }
 }

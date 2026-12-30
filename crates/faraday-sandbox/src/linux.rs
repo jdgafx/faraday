@@ -1685,6 +1685,19 @@ pub fn run_linux_sandbox_full(
     let home_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| FaradayError::fail_closed("HOME environment variable not set"))?;
+    let ws_canon_check = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let home_canon_check = home_dir
+        .canonicalize()
+        .unwrap_or_else(|_| home_dir.clone());
+    if home_canon_check.starts_with(&ws_canon_check) {
+        return Err(FaradayError::fail_closed(format!(
+            "refusing to run with workspace '{}' equal to or containing host HOME '{}' (would shadow $HOME isolation and expose host credentials/startup files)",
+            ws_canon_check.display(),
+            home_canon_check.display()
+        )));
+    }
 
     // Canonicalize sandbox_home_overlay ONCE up front (rejecting symlinks & host-credential overlap)
     // so StubGuard coordination, pre-run snapshots, stub creation, bwrap `--bind`, and post-run

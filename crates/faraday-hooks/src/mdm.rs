@@ -352,6 +352,10 @@ decision = "forbidden"
             "PreToolUse": [{
                 "command": bin,
                 "args": ["hook", "pre-tool", "--format", "agy"]
+            }],
+            "PostToolUse": [{
+                "command": bin,
+                "args": ["hook", "post-tool", "--format", "agy"]
             }]
         }
     });
@@ -387,7 +391,7 @@ decision = "forbidden"
                 "timeoutMs": 2000
             }],
             "afterFileEdit": [{
-                "command": format!("{bin} hook post-tool --format agent-plugins"),
+                "command": format!("{bin} hook post-tool --format cursor"),
                 "failClosed": true,
                 "timeoutMs": 2000
             }]
@@ -507,6 +511,10 @@ decision = "forbidden"
             "PreToolUse": [{
                 "command": bin,
                 "args": ["hook", "pre-tool", "--format", "agent-plugins"]
+            }],
+            "PostToolUse": [{
+                "command": bin,
+                "args": ["hook", "post-tool", "--format", "agent-plugins"]
             }]
         }
     });
@@ -590,6 +598,7 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
         || agy_hooks["$schema"] != "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
         || agy_hooks.get("version").is_some()
         || !agy_hooks["hooks"]["PreToolUse"][0]["args"].is_array()
+        || !agy_hooks["hooks"]["PostToolUse"][0]["args"].is_array()
         || agy_ctr["enableTerminalSandbox"] != false
     {
         return Err(FaradayError::fail_closed("Antigravity MDM bundle incomplete"));
@@ -604,6 +613,14 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
         if cursor["hooks"][hook_name][0]["failClosed"] != true {
             return Err(FaradayError::fail_closed(format!("Cursor hook '{hook_name}' missing failClosed: true")));
         }
+    }
+    if !cursor["hooks"]["afterFileEdit"][0]["command"]
+        .as_str()
+        .is_some_and(|c| c.contains("--format cursor"))
+    {
+        return Err(FaradayError::fail_closed(
+            "Cursor afterFileEdit hook must use `--format cursor` so exit 2 enforces failClosed",
+        ));
     }
 
     // 5. GitHub Copilot CLI
@@ -665,6 +682,7 @@ pub fn validate_mdm_bundle(out_dir: &Path) -> Result<()> {
     if ap["$schema"] != "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
         || ap.get("version").is_some()
         || !ap["hooks"]["PreToolUse"][0]["args"].is_array()
+        || !ap["hooks"]["PostToolUse"][0]["args"].is_array()
     {
         return Err(FaradayError::fail_closed("Agent Plugins 1.1.0 hooks.json incomplete"));
     }
