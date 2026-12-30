@@ -215,11 +215,7 @@ pub fn run_windows_sandbox(
             // Serialize the exact resolved outer Policy (including `--profile` / `--preset`)
             // to a temporary YAML file and forward it via `wslpath -a` so WSL2 never silently
             // substitutes a weaker workspace/default policy.
-            let yaml = serde_yaml::to_string(policy).map_err(|e| {
-                FaradayError::fail_closed(format!(
-                    "failed to serialize policy for WSL2 delegation: {e}"
-                ))
-            })?;
+            let yaml = policy.to_yaml_string()?;
             let mut tmp = tempfile::Builder::new()
                 .prefix("faraday-wsl-policy-")
                 .suffix(".yaml")
